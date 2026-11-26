@@ -47,6 +47,7 @@ type serveConfig struct {
 	rootDir         string
 	socketPath      string
 	guestStacksPath string
+	guestAllowPaths []string
 	maxDepth        int
 	excludedDir     []string
 	allowedOrigins  []string
@@ -58,6 +59,7 @@ func NewCommand(dockerCli command.Cli, backendOptions func() []composepkg.Option
 		port            int
 		socketPath      string
 		guestStacksPath string
+		guestAllowPaths []string
 		maxDepth        int
 		exclusions      []string
 		allowedOrigins  []string
@@ -76,6 +78,7 @@ func NewCommand(dockerCli command.Cli, backendOptions func() []composepkg.Option
 				rootDir:         ".",
 				socketPath:      socketPath,
 				guestStacksPath: guestStacksPath,
+				guestAllowPaths: slices.Clone(guestAllowPaths),
 				maxDepth:        maxDepth,
 				excludedDir:     slices.Clone(exclusions),
 				allowedOrigins:  slices.Clone(allowedOrigins),
@@ -87,7 +90,7 @@ func NewCommand(dockerCli command.Cli, backendOptions func() []composepkg.Option
 				return err
 			}
 			if cfg.guestStacksPath != "" {
-				backendOpts = append(slices.Clone(backendOpts), composepkg.WithBindPathMapping(cfg.rootDir, cfg.guestStacksPath))
+				backendOpts = append(slices.Clone(backendOpts), composepkg.WithBindPathMapping(cfg.rootDir, cfg.guestStacksPath, cfg.guestAllowPaths...))
 			}
 
 			target, err := serveTargetForConfig(cfg, port)
@@ -123,6 +126,7 @@ func NewCommand(dockerCli command.Cli, backendOptions func() []composepkg.Option
 	cmd.Flags().IntVarP(&port, "port", "p", 0, "Listen on the given TCP port instead of a unix socket")
 	cmd.Flags().StringVar(&socketPath, "socket", "", "Unix socket path (defaults to DIR/compose.sock)")
 	cmd.Flags().StringVar(&guestStacksPath, "guest-stacks-path", "", "Translate stack bind sources to this guest directory")
+	cmd.Flags().StringArrayVar(&guestAllowPaths, "guest-allow-path", nil, "Guest-local bind source directory allowed without host path translation; repeat to allow multiple paths")
 	cmd.Flags().IntVar(&maxDepth, "max-depth", defaultMaxDepth, "Maximum directory depth to crawl for Compose files")
 	cmd.Flags().StringArrayVar(&exclusions, "exclude", slices.Clone(defaultExcludedDirs), "Directory names to exclude while crawling")
 	cmd.Flags().StringArrayVar(&allowedOrigins, "allowed-origins", nil, "Allowed CORS origins; repeat the flag to allow multiple origins")

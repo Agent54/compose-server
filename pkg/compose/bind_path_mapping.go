@@ -24,13 +24,16 @@ import (
 )
 
 type bindPathMapping struct {
-	hostRoot  string
-	guestRoot string
+	hostRoot        string
+	guestRoot       string
+	guestAllowPaths []string
 }
 
 // WithBindPathMapping translates host-side stack files into paths visible to a
 // Docker daemon running in a VM. Project loading and builds still use host paths.
-func WithBindPathMapping(hostRoot, guestRoot string) Option {
+// Optional guestAllowPaths list VM-local absolute directories (outside hostRoot)
+// that may be bind-mounted directly into containers without host path translation.
+func WithBindPathMapping(hostRoot, guestRoot string, guestAllowPaths ...string) Option {
 	return func(service *composeService) error {
 		if !filepath.IsAbs(hostRoot) || !filepath.IsAbs(guestRoot) {
 			return fmt.Errorf("stack bind mapping requires absolute host and guest roots")
@@ -39,9 +42,33 @@ func WithBindPathMapping(hostRoot, guestRoot string) Option {
 		if err != nil {
 			return fmt.Errorf("resolve stacks folder %q: %w", hostRoot, err)
 		}
-		service.bindPathMapping = &bindPathMapping{hostRoot: resolved, guestRoot: filepath.Clean(guestRoot)}
+		cleanedAllow := make([]string, 0, len(guestAllowPaths))
+		for _, raw := range guestAllowPaths {
+			if !filepath.IsAbs(raw) {
+				return fmt.Errorf("guest allow path %q must be an absolute path", raw)
+			}
+			clean := filepath.Clean(raw)
+			if clean == "/" {
+				return fmt.Errorf("guest allow path cannot be the filesystem root %q", raw)
+			}
+			cleanedAllow = append(cleanedAllow, clean)
+		}
+		service.bindPathMapping = &bindPathMapping{
+			hostRoot:        resolved,
+			guestRoot:       filepath.Clean(guestRoot),
+			guestAllowPaths: cleanedAllow,
+		}
 		return nil
 	}
+}
+
+func (m *bindPathMapping) isAllowedGuestPath(source string) bool {
+	for _, allowed := range m.guestAllowPaths {
+		if source == allowed || strings.HasPrefix(source, allowed+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *bindPathMapping) guestSource(source string) (string, error) {
@@ -52,9 +79,11 @@ func (m *bindPathMapping) guestSource(source string) (string, error) {
 		return "", fmt.Errorf("bind source %q is not an absolute host path", source)
 	}
 	source = filepath.Clean(source)
-	// Docker control/storage and timezone files are supplied by the Linux guest.
+	// Docker control/storage, timezone files, and explicitly allowed guest-local
+	// directories are supplied directly by the Linux guest.
 	if source == "/etc/localtime" || source == "/etc/timezone" || source == "/var/run/docker.sock" || source == "/run/docker.sock" ||
-		source == "/var/lib/docker" || strings.HasPrefix(source, "/var/lib/docker/") {
+		source == "/var/lib/docker" || strings.HasPrefix(source, "/var/lib/docker/") ||
+		m.isAllowedGuestPath(source) {
 		return source, nil
 	}
 	resolved, err := resolveBindSource(source)

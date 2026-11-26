@@ -52,11 +52,39 @@ func TestBindPathMapping(t *testing.T) {
 		assert.NilError(t, err)
 		assert.Equal(t, got, tc.want)
 	}
-	for _, source := range []string{outside, root + "-other/file", filepath.Join(root, "escape", "new"), filepath.Join(root, "..", "outside"), "/var/lib/docker/../outside"} {
+	for _, source := range []string{outside, root + "-other/file", filepath.Join(root, "escape", "new"), filepath.Join(root, "..", "outside"), "/var/lib/docker/../outside", "/storage/workspaces"} {
 		_, err := mapping.guestSource(source)
 		assert.Assert(t, err != nil, source)
 		assert.Assert(t, strings.Contains(err.Error(), "outside the stacks folder"), err.Error())
 	}
+}
+
+func TestBindPathMappingGuestAllowPaths(t *testing.T) {
+	root := t.TempDir()
+	service := &composeService{}
+	assert.NilError(t, WithBindPathMapping(root, "/stacks", "/storage/workspaces/")(service))
+	mapping := service.bindPathMapping
+
+	for _, tc := range []struct {
+		source string
+		want   string
+	}{
+		{"/storage/workspaces", "/storage/workspaces"},
+		{"/storage/workspaces/demo", "/storage/workspaces/demo"},
+		{"/storage/workspaces/demo/sub", "/storage/workspaces/demo/sub"},
+	} {
+		got, err := mapping.guestSource(tc.source)
+		assert.NilError(t, err)
+		assert.Equal(t, got, tc.want)
+	}
+	for _, source := range []string{"/storage/workspaces/../outside", "/storage/workspaces-other", "/storage/other"} {
+		_, err := mapping.guestSource(source)
+		assert.Assert(t, err != nil, source)
+		assert.Assert(t, strings.Contains(err.Error(), "outside the stacks folder"), err.Error())
+	}
+
+	assert.Assert(t, WithBindPathMapping(root, "/stacks", "/")(service) != nil)
+	assert.Assert(t, WithBindPathMapping(root, "/stacks", "relative/path")(service) != nil)
 }
 
 func TestBindMappingDoesNotChangeDefaultCompose(t *testing.T) {
