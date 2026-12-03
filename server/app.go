@@ -192,23 +192,7 @@ func (a *serverApp) listStacks(ctx context.Context, options composeapi.ListOptio
 
 func (a *serverApp) upProject(ctx context.Context, req upRequest) (actionResponse, error) {
 	if req.Watch {
-		projectName, projects, configFiles, err := a.resolveUpWatchProjects(ctx, req.Project, req.Path, req.Services)
-		if err != nil {
-			return actionResponse{}, err
-		}
-		for _, project := range projects {
-			prepareProjectForWatch(project)
-		}
-		if err := a.startWatch(projectName, projects, req.Services, req.Build, req.RemoveOrphans); err != nil {
-			return actionResponse{}, err
-		}
-		return actionResponse{
-			OK:          true,
-			Project:     projectName,
-			ConfigFiles: configFiles,
-			Watching:    true,
-			WatchURL:    watchURL(projectName, true),
-		}, nil
+		return a.upWatchProject(ctx, req)
 	}
 
 	projects, backend, projectName, err := a.resolveUpProjects(ctx, req.Project, req.Path)
@@ -220,7 +204,6 @@ func (a *serverApp) upProject(ctx context.Context, req upRequest) (actionRespons
 		return actionResponse{}, err
 	}
 
-	var buildID string
 	unlock, err := a.lockProjectMutation(ctx, projectName)
 	if err != nil {
 		return actionResponse{}, err
@@ -231,68 +214,13 @@ func (a *serverApp) upProject(ctx context.Context, req upRequest) (actionRespons
 			unlock()
 		}
 	}()
-	if req.Build {
-		var buildServices []string
-		for _, project := range projects {
-			buildServices = append(buildServices, serviceSelection(project, req.Services)...)
-		}
-		buildID = a.builds.start(projectName, buildServices...)
-		backend, err = a.instrumentedBuildBackend(buildID, projectName)
-		if err != nil {
-			a.builds.finish(buildID, false)
-			return actionResponse{}, err
-		}
-		projects, _, err = a.resolveProjectVariantsWithBackend(ctx, backend, req.Project, req.Path)
-		if err != nil {
-			a.builds.finish(buildID, false)
-			return actionResponse{}, err
-		}
-		projects, err = filterProjectVariantsByServices(projects, req.Services)
-		if err != nil {
-			a.builds.finish(buildID, false)
-			return actionResponse{}, err
-		}
-	}
 
-	runUp := func(runCtx context.Context) error {
-		var upErr error
-		for _, project := range projects {
-			services, ok := servicesForProject(project, req.Services)
-			if !ok {
-				continue
-			}
-			var buildPtr *composeapi.BuildOptions
-			if req.Build {
-				prepareProjectForBuild(project)
-				build := a.newBuildOptionsForServices(project, services)
-				buildPtr = &build
-			}
-			runErr := backend.Up(runCtx, project, composeapi.UpOptions{
-				Create: composeapi.CreateOptions{
-					Build:                buildPtr,
-					Services:             services,
-					RemoveOrphans:        req.RemoveOrphans,
-					Recreate:             composeapi.RecreateDiverged,
-					RecreateDependencies: composeapi.RecreateDiverged,
-					Inherit:              true,
-				},
-				Start: composeapi.StartOptions{
-					Project:  project,
-					Services: services,
-				},
-			})
-			if runErr != nil {
-				upErr = runErr
-				break
-			}
+	var buildID string
+	if req.Build {
+		buildID, backend, projects, err = a.prepareUpBuild(ctx, req, projectName, projects)
+		if err != nil {
+			return actionResponse{}, err
 		}
-		if buildID != "" {
-			if upErr != nil {
-				_, _ = fmt.Fprintf(a.builds.writer(buildID, projectName, "stderr"), "%v\n", upErr)
-			}
-			a.builds.finish(buildID, upErr == nil)
-		}
-		return upErr
 	}
 
 	resp := actionResponse{
@@ -310,16 +238,101 @@ func (a *serverApp) upProject(ctx context.Context, req upRequest) (actionRespons
 		runCtx := context.WithoutCancel(ctx)
 		go func() {
 			defer unlock()
-			_ = runUp(runCtx)
+			_ = a.executeUpProjects(runCtx, backend, projects, projectName, buildID, req)
 		}()
 		return resp, nil
 	}
 
-	if upErr := runUp(ctx); upErr != nil {
+	if upErr := a.executeUpProjects(ctx, backend, projects, projectName, buildID, req); upErr != nil {
 		return actionResponse{}, upErr
 	}
 
 	return resp, nil
+}
+
+func (a *serverApp) upWatchProject(ctx context.Context, req upRequest) (actionResponse, error) {
+	projectName, projects, configFiles, err := a.resolveUpWatchProjects(ctx, req.Project, req.Path, req.Services)
+	if err != nil {
+		return actionResponse{}, err
+	}
+	for _, project := range projects {
+		prepareProjectForWatch(project)
+	}
+	if err := a.startWatch(projectName, projects, req.Services, req.Build, req.RemoveOrphans); err != nil {
+		return actionResponse{}, err
+	}
+	return actionResponse{
+		OK:          true,
+		Project:     projectName,
+		ConfigFiles: configFiles,
+		Watching:    true,
+		WatchURL:    watchURL(projectName, true),
+	}, nil
+}
+
+func (a *serverApp) prepareUpBuild(ctx context.Context, req upRequest, projectName string, projects []*types.Project) (string, composeapi.Compose, []*types.Project, error) {
+	var buildServices []string
+	for _, project := range projects {
+		buildServices = append(buildServices, serviceSelection(project, req.Services)...)
+	}
+	buildID := a.builds.start(projectName, buildServices...)
+	backend, err := a.instrumentedBuildBackend(buildID, projectName)
+	if err != nil {
+		a.builds.finish(buildID, false)
+		return "", nil, nil, err
+	}
+	projects, _, err = a.resolveProjectVariantsWithBackend(ctx, backend, req.Project, req.Path)
+	if err != nil {
+		a.builds.finish(buildID, false)
+		return "", nil, nil, err
+	}
+	projects, err = filterProjectVariantsByServices(projects, req.Services)
+	if err != nil {
+		a.builds.finish(buildID, false)
+		return "", nil, nil, err
+	}
+	return buildID, backend, projects, nil
+}
+
+func (a *serverApp) executeUpProjects(ctx context.Context, backend composeapi.Compose, projects []*types.Project, projectName, buildID string, req upRequest) error {
+	var upErr error
+	for _, project := range projects {
+		services, ok := servicesForProject(project, req.Services)
+		if !ok {
+			continue
+		}
+		var buildPtr *composeapi.BuildOptions
+		if req.Build {
+			prepareProjectForBuild(project)
+			build := a.newBuildOptionsForServices(project, services)
+			buildPtr = &build
+		}
+		runErr := backend.Up(ctx, project, composeapi.UpOptions{
+			Create: composeapi.CreateOptions{
+				Build:                buildPtr,
+				Services:             services,
+				RemoveOrphans:        req.RemoveOrphans,
+				Recreate:             composeapi.RecreateDiverged,
+				RecreateDependencies: composeapi.RecreateDiverged,
+				Inherit:              true,
+			},
+			Start: composeapi.StartOptions{
+				Project:  project,
+				Services: services,
+			},
+		})
+		if runErr != nil {
+			upErr = runErr
+			break
+		}
+	}
+	if buildID != "" {
+		if upErr != nil {
+			_, _ = fmt.Fprintf(a.builds.writer(buildID, projectName, "stderr"), "%v\n", upErr)
+		}
+		a.builds.finish(buildID, upErr == nil)
+	}
+	return upErr
 }
 
 func (a *serverApp) instrumentedBuildBackend(buildID, projectName string) (composeapi.Compose, error) {

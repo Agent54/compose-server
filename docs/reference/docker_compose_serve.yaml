@@ -25,6 +25,17 @@ options:
       experimentalcli: false
       kubernetes: false
       swarm: false
+    - option: guest-allow-path
+      value_type: stringArray
+      default_value: '[]'
+      description: |
+        Guest-local bind source directory allowed without host path translation; repeat to allow multiple paths
+      deprecated: false
+      hidden: false
+      experimental: false
+      experimentalcli: false
+      kubernetes: false
+      swarm: false
     - option: guest-stacks-path
       value_type: string
       description: Translate stack bind sources to this guest directory

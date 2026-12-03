@@ -334,7 +334,7 @@ func TestStreamAllBuildsMultiplexesConcurrentBuilds(t *testing.T) {
 	assert.NilError(t, err)
 	resp, err := http.DefaultClient.Do(req)
 	assert.NilError(t, err)
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	assert.Equal(t, resp.StatusCode, http.StatusOK)
 
 	messages := make(chan sseMessage, 32)
