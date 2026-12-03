@@ -462,3 +462,13 @@ jobs:
           # (softprops updates an existing release for the tag instead of failing)
           overwrite_files: false
           token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Trigger Xe Launcher component updates
+        if: github.repository == 'Agent54/compose-server' && contains(github.ref_name, '-int.')
+        env:
+          GH_TOKEN: ${{ secrets.XE_LAUNCHER_TOKEN }}
+        run: |
+          gh api \
+            --method POST \
+            repos/Agent54/xe-computer-launcher/actions/workflows/component-updates.yml/dispatches \
+            --raw-field ref=int \
+            --raw-field 'inputs[component]=all'

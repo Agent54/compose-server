@@ -214,11 +214,19 @@ func (r *composeRouter) upProject(ctx context.Context, w http.ResponseWriter, re
 	if err != nil {
 		return err
 	}
-	return writeJSON(w, http.StatusOK, resp)
+	status := http.StatusOK
+	if body.Async && resp.BuildID != "" {
+		status = http.StatusAccepted
+	}
+	return writeJSON(w, status, resp)
 }
 
 func (r *composeRouter) listBuilds(ctx context.Context, w http.ResponseWriter, req *http.Request, vars map[string]string) error {
 	return writeJSON(w, http.StatusOK, r.app.listBuilds())
+}
+
+func (r *composeRouter) streamAllBuilds(ctx context.Context, w http.ResponseWriter, req *http.Request, vars map[string]string) error {
+	return r.app.streamAllBuilds(ctx, w)
 }
 
 func (r *composeRouter) streamBuild(ctx context.Context, w http.ResponseWriter, req *http.Request, vars map[string]string) error {
@@ -609,6 +617,7 @@ func serveRoutes() []routeSpec {
 				{Name: "build", Type: "boolean", Description: "Build before starting"},
 				{Name: "watch", Type: "boolean", Description: "Start watch mode after up succeeds"},
 				{Name: "removeOrphans", Type: "boolean", Description: "Remove orphan containers"},
+				{Name: "async", Type: "boolean", Description: "When building without watch, return HTTP 202 with buildId immediately and run up in the background"},
 			},
 			handler: func(r *composeRouter) httputils.APIFunc { return r.upProject },
 		},
@@ -617,6 +626,12 @@ func serveRoutes() []routeSpec {
 			path:    "/builds",
 			summary: "List builds seen by this compose serve process, newest first",
 			handler: func(r *composeRouter) httputils.APIFunc { return r.listBuilds },
+		},
+		{
+			method:  http.MethodGet,
+			path:    "/builds/stream",
+			summary: "Multiplex all active and upcoming builds' output over a single SSE stream",
+			handler: func(r *composeRouter) httputils.APIFunc { return r.streamAllBuilds },
 		},
 		{
 			method:  http.MethodGet,

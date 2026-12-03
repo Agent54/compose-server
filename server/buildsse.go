@@ -31,10 +31,12 @@ import (
 )
 
 type buildRegistry struct {
-	mu     sync.Mutex
-	nextID uint64
-	builds map[string]*buildRecord
-	order  []string
+	mu             sync.Mutex
+	nextID         uint64
+	builds         map[string]*buildRecord
+	order          []string
+	allSubscribers map[int]chan sseMessage
+	nextAllSubID   int
 }
 
 type buildRecord struct {
@@ -78,7 +80,10 @@ type buildStreamWriter struct {
 }
 
 func newBuildRegistry() *buildRegistry {
-	return &buildRegistry{builds: map[string]*buildRecord{}}
+	return &buildRegistry{
+		builds:         map[string]*buildRecord{},
+		allSubscribers: map[int]chan sseMessage{},
+	}
 }
 
 func (r *buildRegistry) start(project string, services ...string) string {
@@ -99,13 +104,21 @@ func (r *buildRegistry) start(project string, services ...string) string {
 		subscribers: map[int]chan sseMessage{},
 	}
 	r.order = append(r.order, buildID)
-	r.builds[buildID].messages = append(r.builds[buildID].messages, sseMessage{
+	startMsg := sseMessage{
+		BuildID: buildID,
 		Project: project,
 		Stream:  "status",
 		Source:  composeapi.ResourceCompose,
 		Message: "Build started",
 		Time:    now,
-	})
+	}
+	r.builds[buildID].messages = append(r.builds[buildID].messages, startMsg)
+	for _, ch := range r.allSubscribers {
+		select {
+		case ch <- startMsg:
+		default:
+		}
+	}
 	return buildID
 }
 
@@ -125,6 +138,7 @@ func (r *buildRegistry) finish(buildID string, success bool) {
 	record.finishedAt = &now
 	record.success = &success
 	finalMessage := sseMessage{
+		BuildID: buildID,
 		Project: record.project,
 		Stream:  "status",
 		Source:  composeapi.ResourceCompose,
@@ -143,6 +157,12 @@ func (r *buildRegistry) finish(buildID string, success bool) {
 	for id, ch := range record.subscribers {
 		delete(record.subscribers, id)
 		subscribers = append(subscribers, ch)
+	}
+	for _, ch := range r.allSubscribers {
+		select {
+		case ch <- finalMessage:
+		default:
+		}
 	}
 	r.mu.Unlock()
 
@@ -266,6 +286,65 @@ func (r *buildRegistry) subscribe(buildID string) ([]sseMessage, <-chan sseMessa
 	}, nil
 }
 
+func (r *buildRegistry) streamAll(ctx context.Context, w http.ResponseWriter) error {
+	backlog, ch, unsubscribe := r.subscribeAll()
+	defer unsubscribe()
+
+	stream, err := newTextSSEStream(w)
+	if err != nil {
+		return err
+	}
+
+	for _, msg := range backlog {
+		if err := stream.Send("message", string(mustMarshalSSE(msg))); err != nil {
+			return nil
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case msg, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			if err := stream.Send("message", string(mustMarshalSSE(msg))); err != nil {
+				return nil
+			}
+		}
+	}
+}
+
+func (r *buildRegistry) subscribeAll() ([]sseMessage, <-chan sseMessage, func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	var backlog []sseMessage
+	for _, id := range r.order {
+		record := r.builds[id]
+		if record == nil || record.finishedAt != nil {
+			continue
+		}
+		backlog = append(backlog, record.messages...)
+	}
+
+	subID := r.nextAllSubID
+	r.nextAllSubID++
+	ch := make(chan sseMessage, 256)
+	r.allSubscribers[subID] = ch
+	return backlog, ch, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		subscriber, ok := r.allSubscribers[subID]
+		if !ok {
+			return
+		}
+		delete(r.allSubscribers, subID)
+		close(subscriber)
+	}
+}
+
 func (r *buildRegistry) emit(buildID string, msg sseMessage) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -274,8 +353,15 @@ func (r *buildRegistry) emit(buildID string, msg sseMessage) {
 	if record == nil {
 		return
 	}
+	msg.BuildID = buildID
 	record.messages = append(record.messages, msg)
 	for _, ch := range record.subscribers {
+		select {
+		case ch <- msg:
+		default:
+		}
+	}
+	for _, ch := range r.allSubscribers {
 		select {
 		case ch <- msg:
 		default:

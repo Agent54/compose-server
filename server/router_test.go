@@ -17,11 +17,14 @@
 package serve
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -218,9 +221,166 @@ func TestRootReturnsSchemaFromRouteDefinitions(t *testing.T) {
 	assert.Assert(t, hasRoute(schema.Routes, http.MethodGet, "/stats/{project}"))
 	assert.Assert(t, !hasRoute(schema.Routes, http.MethodGet, "/system/df"))
 	assert.Assert(t, hasRoute(schema.Routes, http.MethodGet, "/builds"))
+	assert.Assert(t, hasRoute(schema.Routes, http.MethodGet, "/builds/stream"))
 	assert.Assert(t, hasRoute(schema.Routes, http.MethodGet, "/builds/{build}/stream"))
 	assert.Assert(t, hasRoute(schema.Routes, http.MethodGet, "/config/{project}"))
 	assert.Assert(t, hasRoute(schema.Routes, http.MethodPost, "/pause/{project}"))
+}
+
+func TestUpBuildAsyncReturnsAcceptedAndFinishesInBackground(t *testing.T) {
+	backend := mocks.NewMockCompose(gomock.NewController(t))
+	root := t.TempDir()
+	app := newServerApp(serveConfig{rootDir: root}, func(...composepkg.Option) (composeapi.Compose, error) {
+		return backend, nil
+	}, nil)
+	project := &types.Project{Name: "demo", Services: types.Services{
+		"web": {Name: "web", Build: &types.BuildConfig{Context: root}},
+	}}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	backend.EXPECT().LoadProject(gomock.Any(), gomock.Any()).Return(project, nil).Times(2)
+	backend.EXPECT().Up(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, _ *types.Project, _ composeapi.UpOptions) error {
+		close(started)
+		<-release
+		return nil
+	})
+
+	server := &engineserver.Server{}
+	mux := server.CreateMux(t.Context(), newRouter(app))
+	payload, err := json.Marshal(upRequest{Project: "demo", Path: root, Build: true, Async: true})
+	assert.NilError(t, err)
+	request := httptest.NewRequest(http.MethodPost, "/up", bytes.NewReader(payload))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+
+	mux.ServeHTTP(response, request)
+
+	assert.Equal(t, response.Code, http.StatusAccepted, response.Body.String())
+	var body actionResponse
+	assert.NilError(t, json.Unmarshal(response.Body.Bytes(), &body))
+	assert.Equal(t, body.OK, true)
+	assert.Assert(t, body.BuildID != "")
+	assert.Equal(t, body.BuildURL, buildURL(body.BuildID))
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background build did not start")
+	}
+	history := app.listBuilds()
+	assert.Equal(t, len(history), 1)
+	assert.Equal(t, history[0].ID, body.BuildID)
+	assert.Equal(t, history[0].Status, "running")
+
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		history = app.listBuilds()
+		if len(history) == 1 && history[0].Status == "succeeded" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected async build to finish as succeeded, got %+v", app.listBuilds())
+}
+
+func TestUpBuildAsyncFailureRecordsErrorInBuildStream(t *testing.T) {
+	backend := mocks.NewMockCompose(gomock.NewController(t))
+	root := t.TempDir()
+	app := newServerApp(serveConfig{rootDir: root}, func(...composepkg.Option) (composeapi.Compose, error) {
+		return backend, nil
+	}, nil)
+	project := &types.Project{Name: "demo", Services: types.Services{
+		"web": {Name: "web", Build: &types.BuildConfig{Context: root}},
+	}}
+	backend.EXPECT().LoadProject(gomock.Any(), gomock.Any()).Return(project, nil).Times(2)
+	backend.EXPECT().Up(gomock.Any(), gomock.Any(), gomock.Any()).Return(errors.New("dockerfile failed"))
+
+	server := &engineserver.Server{}
+	mux := server.CreateMux(t.Context(), newRouter(app))
+	payload, err := json.Marshal(upRequest{Project: "demo", Path: root, Build: true, Async: true})
+	assert.NilError(t, err)
+	request := httptest.NewRequest(http.MethodPost, "/up", bytes.NewReader(payload))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+
+	mux.ServeHTTP(response, request)
+	assert.Equal(t, response.Code, http.StatusAccepted, response.Body.String())
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		history := app.listBuilds()
+		if len(history) == 1 && history[0].Status == "failed" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected async build to finish as failed, got %+v", app.listBuilds())
+}
+
+func TestStreamAllBuildsMultiplexesConcurrentBuilds(t *testing.T) {
+	app := newServerApp(serveConfig{rootDir: t.TempDir()}, nil, nil)
+	server := &engineserver.Server{}
+	mux := server.CreateMux(t.Context(), newRouter(app))
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	firstID := app.builds.start("alpha", "web")
+	_, _ = app.builds.writer(firstID, "alpha", "stdout").Write([]byte("alpha backlog\n"))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/builds/stream", http.NoBody)
+	assert.NilError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	assert.NilError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, resp.StatusCode, http.StatusOK)
+
+	messages := make(chan sseMessage, 32)
+	go func() {
+		scanner := bufio.NewScanner(resp.Body)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			var msg sseMessage
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &msg); err == nil {
+				messages <- msg
+			}
+		}
+		close(messages)
+	}()
+
+	waitFor := func(wantBuildID, wantText string) {
+		t.Helper()
+		timeout := time.After(2 * time.Second)
+		for {
+			select {
+			case msg, ok := <-messages:
+				if !ok {
+					t.Fatalf("stream closed before receiving %q for %s", wantText, wantBuildID)
+				}
+				if msg.BuildID == wantBuildID && strings.Contains(msg.Message, wantText) {
+					return
+				}
+			case <-timeout:
+				t.Fatalf("timed out waiting for %q from build %s", wantText, wantBuildID)
+			}
+		}
+	}
+
+	waitFor(firstID, "alpha backlog")
+
+	secondID := app.builds.start("beta", "api")
+	_, _ = app.builds.writer(secondID, "beta", "stdout").Write([]byte("beta live\n"))
+	app.builds.finish(firstID, true)
+	app.builds.finish(secondID, false)
+
+	waitFor(secondID, "beta live")
+	waitFor(firstID, "Build completed")
+	waitFor(secondID, "Build failed")
 }
 
 func hasRoute(routes []routeSchema, method, path string) bool {

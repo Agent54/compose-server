@@ -72,6 +72,7 @@ type upRequest struct {
 	Build         bool     `json:"build,omitempty"`
 	Watch         bool     `json:"watch,omitempty"`
 	RemoveOrphans bool     `json:"removeOrphans,omitempty"`
+	Async         bool     `json:"async,omitempty"`
 }
 
 type watchRequest struct {
@@ -224,7 +225,12 @@ func (a *serverApp) upProject(ctx context.Context, req upRequest) (actionRespons
 	if err != nil {
 		return actionResponse{}, err
 	}
-	defer unlock()
+	releaseLock := true
+	defer func() {
+		if releaseLock {
+			unlock()
+		}
+	}()
 	if req.Build {
 		var buildServices []string
 		for _, project := range projects {
@@ -248,48 +254,48 @@ func (a *serverApp) upProject(ctx context.Context, req upRequest) (actionRespons
 		}
 	}
 
-	var upErr error
-	for _, project := range projects {
-		services, ok := servicesForProject(project, req.Services)
-		if !ok {
-			continue
+	runUp := func(runCtx context.Context) error {
+		var upErr error
+		for _, project := range projects {
+			services, ok := servicesForProject(project, req.Services)
+			if !ok {
+				continue
+			}
+			var buildPtr *composeapi.BuildOptions
+			if req.Build {
+				prepareProjectForBuild(project)
+				build := a.newBuildOptionsForServices(project, services)
+				buildPtr = &build
+			}
+			runErr := backend.Up(runCtx, project, composeapi.UpOptions{
+				Create: composeapi.CreateOptions{
+					Build:                buildPtr,
+					Services:             services,
+					RemoveOrphans:        req.RemoveOrphans,
+					Recreate:             composeapi.RecreateDiverged,
+					RecreateDependencies: composeapi.RecreateDiverged,
+					Inherit:              true,
+				},
+				Start: composeapi.StartOptions{
+					Project:  project,
+					Services: services,
+				},
+			})
+			if runErr != nil {
+				upErr = runErr
+				break
+			}
 		}
-		var buildPtr *composeapi.BuildOptions
-		if req.Build {
-			prepareProjectForBuild(project)
-			build := a.newBuildOptionsForServices(project, services)
-			buildPtr = &build
+		if buildID != "" {
+			if upErr != nil {
+				_, _ = fmt.Fprintf(a.builds.writer(buildID, projectName, "stderr"), "%v\n", upErr)
+			}
+			a.builds.finish(buildID, upErr == nil)
 		}
-		err = backend.Up(ctx, project, composeapi.UpOptions{
-			Create: composeapi.CreateOptions{
-				Build:                buildPtr,
-				Services:             services,
-				RemoveOrphans:        req.RemoveOrphans,
-				Recreate:             composeapi.RecreateDiverged,
-				RecreateDependencies: composeapi.RecreateDiverged,
-				Inherit:              true,
-			},
-			Start: composeapi.StartOptions{
-				Project:  project,
-				Services: services,
-			},
-		})
-		if err != nil {
-			upErr = err
-			break
-		}
-	}
-	if buildID != "" {
-		if upErr != nil {
-			_, _ = fmt.Fprintf(a.builds.writer(buildID, projectName, "stderr"), "%v\n", upErr)
-		}
-		a.builds.finish(buildID, upErr == nil)
-	}
-	if upErr != nil {
-		return actionResponse{}, upErr
+		return upErr
 	}
 
-	return actionResponse{
+	resp := actionResponse{
 		OK:          true,
 		Project:     projectName,
 		ConfigFiles: strings.Join(uniqueProjectConfigFiles(projects), ","),
@@ -297,7 +303,23 @@ func (a *serverApp) upProject(ctx context.Context, req upRequest) (actionRespons
 		WatchURL:    watchURL(projectName, req.Watch),
 		BuildID:     buildID,
 		BuildURL:    buildURL(buildID),
-	}, nil
+	}
+
+	if req.Async && buildID != "" {
+		releaseLock = false
+		runCtx := context.WithoutCancel(ctx)
+		go func() {
+			defer unlock()
+			_ = runUp(runCtx)
+		}()
+		return resp, nil
+	}
+
+	if upErr := runUp(ctx); upErr != nil {
+		return actionResponse{}, upErr
+	}
+
+	return resp, nil
 }
 
 func (a *serverApp) instrumentedBuildBackend(buildID, projectName string) (composeapi.Compose, error) {
@@ -314,6 +336,10 @@ func (a *serverApp) listBuilds() []buildSummary {
 
 func (a *serverApp) streamBuild(ctx context.Context, buildID string, w http.ResponseWriter) error {
 	return a.builds.stream(ctx, buildID, w)
+}
+
+func (a *serverApp) streamAllBuilds(ctx context.Context, w http.ResponseWriter) error {
+	return a.builds.streamAll(ctx, w)
 }
 
 func (a *serverApp) renderProjectConfig(ctx context.Context, projectName, requestPath, format string) ([]byte, string, error) {
@@ -1652,6 +1678,7 @@ func buildURL(buildID string) string {
 }
 
 type sseMessage struct {
+	BuildID string    `json:"buildId,omitempty"`
 	Project string    `json:"project"`
 	Stream  string    `json:"stream"`
 	Source  string    `json:"source"`
