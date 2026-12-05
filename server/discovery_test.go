@@ -17,9 +17,9 @@
 package serve
 
 import (
-	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/compose-spec/compose-go/v2/types"
@@ -28,6 +28,7 @@ import (
 
 	composeapi "github.com/docker/compose/v5/pkg/api"
 	composepkg "github.com/docker/compose/v5/pkg/compose"
+	"github.com/docker/compose/v5/server/errdefs"
 )
 
 func TestFindComposeDirectoriesHonorsDepthAndExclusions(t *testing.T) {
@@ -79,28 +80,120 @@ services:
     image: postgres:latest
 `), 0o644))
 
-	service, err := composepkg.NewComposeService(nil)
+	app, backend := discoveryApp(t, root)
+	projects, failures, err := app.discoverProjects(t.Context(), backend)
 	assert.NilError(t, err)
+	assert.Equal(t, len(failures), 0)
+	assert.Equal(t, len(projects), 1)
+	stack := composepkg.StackForLoadedProject(projects[0], "uncreated")
+	assert.Equal(t, stack.Name, "demo")
+	assert.Equal(t, stack.Status, "uncreated(2)")
+	assert.Equal(t, stack.ConfigFiles, filepath.Join(projectDir, "compose.yaml"))
+}
 
-	projects, err := discoverComposeProjects(t.Context(), discoveryOptions{
-		rootDir:     root,
-		maxDepth:    2,
-		excludedDir: defaultExcludedDirs,
-	}, func(ctx context.Context, dir string) (composeapi.Stack, error) {
-		project, err := service.LoadProject(ctx, composeapi.ProjectLoadOptions{
-			WorkingDir: dir,
-			Offline:    true,
-		})
-		if err != nil {
-			return composeapi.Stack{}, err
-		}
-		return composepkg.StackForLoadedProject(project, "uncreated"), nil
-	})
+func TestDiscoverProjectsReportsLoadFailures(t *testing.T) {
+	root := t.TempDir()
+	writeComposeFile(t, filepath.Join(root, "ok"), "services:\n  web:\n    image: nginx\n")
+	broken := filepath.Join(root, "broken")
+	writeComposeFile(t, broken, "name: broken-stack\nservices:\n  web:\n    image: nginx\n    depends_on: [missing]\n")
+	writeComposeFile(t, filepath.Join(root, "secret"), "name: needs-secret\nservices:\n  web:\n    image: nginx\n    environment:\n      TOKEN: ${XE_TEST_UNSET_TOKEN:?set it}\n")
+	unparsable := filepath.Join(root, "zz_Unparsable")
+	writeComposeFile(t, unparsable, "services: [\n")
+
+	app, backend := discoveryApp(t, root)
+	projects, failures, err := app.discoverProjects(t.Context(), backend)
 	assert.NilError(t, err)
 	assert.Equal(t, len(projects), 1)
-	assert.Equal(t, projects[0].Name, "demo")
-	assert.Equal(t, projects[0].Status, "uncreated(2)")
-	assert.Equal(t, projects[0].ConfigFiles, filepath.Join(projectDir, "compose.yaml"))
+	assert.Equal(t, projects[0].Name, "ok")
+	assert.Equal(t, len(failures), 3)
+
+	stack := failures[0].stack()
+	assert.Equal(t, stack.Name, "broken-stack")
+	assert.Equal(t, stack.Status, "error")
+	assert.Equal(t, stack.ConfigFiles, filepath.Join(broken, "compose.yaml"))
+	assert.ErrorContains(t, failures[0].err, `undefined service "missing"`)
+	assert.Equal(t, stack.Reason, failures[0].err.Error())
+	assert.Equal(t, failures[1].name, "needs-secret")
+	assert.ErrorContains(t, failures[1].err, "set it")
+	assert.Equal(t, failures[2].name, "zz_unparsable")
+
+	_, err = app.findProjectVariantsByName(t.Context(), backend, "broken-stack")
+	assert.Assert(t, isProjectLoadError(err))
+	assert.Assert(t, errdefs.IsInvalidParameter(err))
+	assert.ErrorContains(t, err, broken)
+	_, err = app.findMergedProjectByName(t.Context(), backend, "broken-stack")
+	assert.Assert(t, isProjectLoadError(err))
+	_, err = app.findMergedProjectByName(t.Context(), backend, "absent")
+	assert.Assert(t, errdefs.IsNotFound(err))
+
+	_, err = app.loadProjectWithBackend(t.Context(), backend, filepath.Join(broken, "compose.yaml"))
+	assert.Assert(t, isProjectLoadError(err))
+	assert.ErrorContains(t, err, `undefined service "missing"`)
+	_, err = app.loadProjectWithBackend(t.Context(), backend, filepath.Join(root, "deleted", "compose.yaml"))
+	assert.Assert(t, err != nil && !isProjectLoadError(err))
+}
+
+func TestLoadComposeProjectAcceptsProfiledBuildContextService(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "app")
+	writeComposeFile(t, dir, `
+name: harness
+services:
+  base:
+    profiles: [base]
+    image: shared-base
+    build: .
+  app:
+    build:
+      context: .
+      additional_contexts:
+        base: service:base
+`)
+	app, backend := discoveryApp(t, root)
+	project, err := loadComposeProject(t.Context(), backend, composeapi.ProjectLoadOptions{WorkingDir: dir, Offline: true})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, project.ServiceNames(), []string{"app"})
+	assert.Equal(t, project.DisabledServices["base"].Image, "shared-base")
+	assert.Assert(t, !slices.Contains(project.Profiles, "base"))
+
+	projects, failures, err := app.discoverProjects(t.Context(), backend)
+	assert.NilError(t, err)
+	assert.Equal(t, len(failures), 0)
+	assert.Equal(t, len(projects), 1)
+}
+
+func TestLoadComposeProjectRejectsUnknownBuildContextService(t *testing.T) {
+	dir := t.TempDir()
+	writeComposeFile(t, dir, `
+services:
+  base:
+    profiles: [base]
+    image: shared-base
+  app:
+    build:
+      context: .
+      additional_contexts:
+        base: service:base
+`)
+	_, backend := discoveryApp(t, dir)
+	_, err := loadComposeProject(t.Context(), backend, composeapi.ProjectLoadOptions{WorkingDir: dir, Offline: true})
+	assert.ErrorContains(t, err, `non-buildable service "base"`)
+}
+
+func discoveryApp(t *testing.T, root string) (*serverApp, composeapi.Compose) {
+	t.Helper()
+	backend, err := composepkg.NewComposeService(nil)
+	assert.NilError(t, err)
+	app := newServerApp(serveConfig{rootDir: root, maxDepth: 2, excludedDir: defaultExcludedDirs}, func(...composepkg.Option) (composeapi.Compose, error) {
+		return backend, nil
+	}, nil)
+	return app, backend
+}
+
+func writeComposeFile(t *testing.T, dir, content string) {
+	t.Helper()
+	assert.NilError(t, os.MkdirAll(dir, 0o755))
+	assert.NilError(t, os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte(content), 0o644))
 }
 
 func TestParsedProjectContainersUseProjectMetadata(t *testing.T) {

@@ -17,7 +17,8 @@
 package serve
 
 import (
-	"context"
+	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -38,23 +39,63 @@ type discoveryOptions struct {
 	excludedDir []string
 }
 
-type projectLoaderFn func(context.Context, string) (composeapi.Stack, error)
+// projectLoadFailure is a discovered directory whose Compose configuration could
+// not be loaded. It is reported instead of hiding the project.
+type projectLoadFailure struct {
+	dir  string
+	name string
+	err  error
+}
 
-func discoverComposeProjects(ctx context.Context, options discoveryOptions, load projectLoaderFn) ([]composeapi.Stack, error) {
-	dirs, err := findComposeDirectories(options)
-	if err != nil {
-		return nil, err
+func (f projectLoadFailure) stack() composeapi.Stack {
+	return composeapi.Stack{
+		ID:          f.name,
+		Name:        f.name,
+		Status:      "error",
+		ConfigFiles: strings.Join(defaultComposeFiles(f.dir), ","),
+		Reason:      f.err.Error(),
 	}
+}
 
-	projects := make([]composeapi.Stack, 0, len(dirs))
-	for _, dir := range dirs {
-		project, err := load(ctx, dir)
-		if err != nil {
-			continue
+// projectLoadError reports that Compose files exist for a project but cannot be
+// loaded. The API maps it to an invalid-parameter error.
+type projectLoadError struct {
+	err error
+}
+
+func (e *projectLoadError) Error() string { return e.err.Error() }
+
+func (e *projectLoadError) Unwrap() error { return e.err }
+
+func (*projectLoadError) InvalidParameter() {}
+
+// newProjectLoadError marks a failed load of existing Compose files. Missing
+// files keep their not-exist error.
+func newProjectLoadError(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return &projectLoadError{err: err}
+}
+
+func isProjectLoadError(err error) bool {
+	var target *projectLoadError
+	return errors.As(err, &target)
+}
+
+// projectLoadFailuresError returns the load failures of the named project, or nil
+// when all of its discovered configurations loaded.
+func projectLoadFailuresError(projectName string, failures []projectLoadFailure) error {
+	var errs []error
+	for _, failure := range failures {
+		if failure.name == projectName {
+			errs = append(errs, fmt.Errorf("project %q in %s failed to load: %w", projectName, failure.dir, failure.err))
 		}
-		projects = append(projects, project)
 	}
-	return projects, nil
+	if len(errs) == 0 {
+		return nil
+	}
+	return &projectLoadError{err: errors.Join(errs...)}
 }
 
 func findComposeDirectories(options discoveryOptions) ([]string, error) {
@@ -121,15 +162,21 @@ func findComposeDirectories(options discoveryOptions) ([]string, error) {
 }
 
 func hasDefaultComposeFile(dir string) bool {
-	for _, name := range composecli.DefaultFileNames {
-		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
-			return true
+	return len(defaultComposeFiles(dir)) > 0
+}
+
+// defaultComposeFiles lists the first default Compose file and override file
+// found in dir.
+func defaultComposeFiles(dir string) []string {
+	var files []string
+	for _, names := range [][]string{composecli.DefaultFileNames, composecli.DefaultOverrideFileNames} {
+		for _, name := range names {
+			path := filepath.Join(dir, name)
+			if _, err := os.Stat(path); err == nil {
+				files = append(files, path)
+				break
+			}
 		}
 	}
-	for _, name := range composecli.DefaultOverrideFileNames {
-		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
-			return true
-		}
-	}
-	return false
+	return files
 }

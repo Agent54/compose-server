@@ -174,13 +174,17 @@ func (a *serverApp) listStacks(ctx context.Context, options composeapi.ListOptio
 	if err != nil {
 		return nil, err
 	}
-	discoveredProjects, err := a.discoverMergedProjects(ctx, backend)
+	discoveredProjects, failures, err := a.discoverMergedProjects(ctx, backend)
 	if err != nil {
 		return nil, err
 	}
-	discovered := make([]composeapi.Stack, 0, len(discoveredProjects))
+	discovered := make([]composeapi.Stack, 0, len(discoveredProjects)+len(failures))
 	for _, project := range discoveredProjects {
 		discovered = append(discovered, composepkg.StackForLoadedProject(project, "uncreated"))
+	}
+	// Failures come last so a loadable variant of the same project keeps its status.
+	for _, failure := range failures {
+		discovered = append(discovered, failure.stack())
 	}
 	stacks := mergeStacks(existing, discovered)
 	watching := a.watches.snapshot()
@@ -814,9 +818,9 @@ func (a *serverApp) resolvePSProject(ctx context.Context, projectName, requestPa
 	if requestPath != "" {
 		projects, name, err := a.resolveProjectVariantsWithBackend(ctx, backend, projectName, requestPath)
 		if err != nil {
-			if projectName != "" && (os.IsNotExist(err) || errdefs.IsNotFound(err)) {
+			if projectName != "" && (os.IsNotExist(err) || errdefs.IsNotFound(err) || isProjectLoadError(err)) {
 				// Docker still has the project's containers after its files are
-				// deleted. Keep them visible so they can be stopped or removed.
+				// deleted or broken. Keep them visible so they can be stopped or removed.
 				if _, pathErr := a.resolveContainerPaths(requestPath); pathErr != nil {
 					return nil, nil, "", pathErr
 				}
@@ -835,7 +839,7 @@ func (a *serverApp) resolvePSProject(ctx context.Context, projectName, requestPa
 	}
 
 	project, err := a.findMergedProjectByName(ctx, backend, projectName)
-	if err != nil && !errdefs.IsNotFound(err) {
+	if err != nil && !errdefs.IsNotFound(err) && !isProjectLoadError(err) {
 		return nil, nil, "", err
 	}
 	if err != nil {
@@ -946,18 +950,18 @@ func (a *serverApp) loadProjectWithBackend(ctx context.Context, backend composea
 	if err != nil {
 		return nil, err
 	}
-	project, err := backend.LoadProject(ctx, composeapi.ProjectLoadOptions{
+	project, err := loadComposeProject(ctx, backend, composeapi.ProjectLoadOptions{
 		WorkingDir:        ref.workingDir,
 		ConfigPaths:       ref.configPaths,
 		Offline:           true,
 		ProjectOptionsFns: runtimeProjectLoadOptions(),
 	})
 	if err != nil {
-		return nil, err
+		return nil, newProjectLoadError(err)
 	}
 	project, err = runtimeProject(project)
 	if err != nil {
-		return nil, err
+		return nil, newProjectLoadError(err)
 	}
 	return project, nil
 }
@@ -1029,7 +1033,9 @@ func (a *serverApp) resolveActionProjects(ctx context.Context, projectName, requ
 	}
 	projects, name, err := a.resolveProjectVariantsWithBackend(ctx, backend, projectName, requestPath)
 	if err != nil {
-		if requestPath == "" && projectName != "" && errdefs.IsNotFound(err) {
+		// Existing containers can still be managed by project name when the
+		// project's files are gone or no longer load.
+		if requestPath == "" && projectName != "" && (errdefs.IsNotFound(err) || isProjectLoadError(err)) {
 			return []*types.Project{nil}, backend, projectName, nil
 		}
 		return nil, nil, "", err
@@ -1128,25 +1134,19 @@ func (a *serverApp) resolveWatchProjects(ctx context.Context, projectName, reque
 }
 
 func (a *serverApp) findProjectVariantsByName(ctx context.Context, backend composeapi.Compose, projectName string) ([]*types.Project, error) {
-	dirs, err := findComposeDirectories(newDiscoveryOptions(a.config))
+	discovered, failures, err := a.discoverProjects(ctx, backend)
 	if err != nil {
+		return nil, err
+	}
+	if err := projectLoadFailuresError(projectName, failures); err != nil {
 		return nil, err
 	}
 
 	projects := make([]*types.Project, 0)
 	seen := map[string]struct{}{}
-	for _, dir := range dirs {
-		project, err := backend.LoadProject(ctx, composeapi.ProjectLoadOptions{
-			WorkingDir:        dir,
-			Offline:           true,
-			ProjectOptionsFns: runtimeProjectLoadOptions(),
-		})
-		if err != nil || project.Name != projectName {
+	for _, project := range discovered {
+		if project.Name != projectName {
 			continue
-		}
-		project, err = runtimeProject(project)
-		if err != nil {
-			return nil, err
 		}
 		key := strings.Join(project.ComposeFiles, ",")
 		if _, ok := seen[key]; ok {
@@ -1162,8 +1162,11 @@ func (a *serverApp) findProjectVariantsByName(ctx context.Context, backend compo
 }
 
 func (a *serverApp) findMergedProjectByName(ctx context.Context, backend composeapi.Compose, projectName string) (*types.Project, error) {
-	projects, err := a.discoverMergedProjects(ctx, backend)
+	projects, failures, err := a.discoverMergedProjects(ctx, backend)
 	if err != nil {
+		return nil, err
+	}
+	if err := projectLoadFailuresError(projectName, failures); err != nil {
 		return nil, err
 	}
 	project, ok := projects[projectName]
@@ -1173,29 +1176,47 @@ func (a *serverApp) findMergedProjectByName(ctx context.Context, backend compose
 	return project, nil
 }
 
-func (a *serverApp) discoverMergedProjects(ctx context.Context, backend composeapi.Compose) (map[string]*types.Project, error) {
+func (a *serverApp) discoverMergedProjects(ctx context.Context, backend composeapi.Compose) (map[string]*types.Project, []projectLoadFailure, error) {
+	discovered, failures, err := a.discoverProjects(ctx, backend)
+	if err != nil {
+		return nil, nil, err
+	}
+	projects := map[string]*types.Project{}
+	for _, project := range discovered {
+		projects[project.Name] = mergeLoadedProjects(projects[project.Name], project)
+	}
+	return projects, failures, nil
+}
+
+// discoverProjects loads the default Compose project of every discovered
+// directory. Directories that fail to load are returned as failures.
+func (a *serverApp) discoverProjects(ctx context.Context, backend composeapi.Compose) ([]*types.Project, []projectLoadFailure, error) {
 	dirs, err := findComposeDirectories(newDiscoveryOptions(a.config))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	projects := map[string]*types.Project{}
+	var projects []*types.Project
+	var failures []projectLoadFailure
 	for _, dir := range dirs {
-		project, err := backend.LoadProject(ctx, composeapi.ProjectLoadOptions{
+		options := composeapi.ProjectLoadOptions{
 			WorkingDir:        dir,
 			Offline:           true,
 			ProjectOptionsFns: runtimeProjectLoadOptions(),
-		})
+		}
+		project, err := loadComposeProject(ctx, backend, options)
 		if err != nil {
+			failures = append(failures, projectLoadFailure{dir: dir, name: failedProjectName(ctx, backend, options), err: err})
 			continue
 		}
-		project, err = runtimeProject(project)
+		resolved, err := runtimeProject(project)
 		if err != nil {
-			return nil, err
+			failures = append(failures, projectLoadFailure{dir: dir, name: project.Name, err: err})
+			continue
 		}
-		projects[project.Name] = mergeLoadedProjects(projects[project.Name], project)
+		projects = append(projects, resolved)
 	}
-	return projects, nil
+	return projects, failures, nil
 }
 
 func mergeLoadedProjects(existing, next *types.Project) *types.Project {

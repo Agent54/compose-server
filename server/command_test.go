@@ -81,6 +81,22 @@ func TestMergeStacksKeepsExistingAndAddsUncreated(t *testing.T) {
 	assert.Equal(t, merged[1].ConfigFiles, "/work/first/compose.yaml,/work/second/compose.yaml")
 }
 
+func TestMergeStacksKeepsLoadErrors(t *testing.T) {
+	merged := mergeStacks(
+		[]composeapi.Stack{{Name: "running", Status: "running(1)", ConfigFiles: "/work/running/compose.yaml"}},
+		[]composeapi.Stack{
+			{Name: "running", Status: "error", ConfigFiles: "/work/running/compose.yaml", Reason: "first"},
+			{Name: "broken", Status: "error", ConfigFiles: "/work/broken/compose.yaml", Reason: "invalid"},
+			{Name: "running", Status: "error", ConfigFiles: "/work/other/compose.yaml", Reason: "second"},
+		},
+	)
+	assert.Equal(t, len(merged), 2)
+	assert.DeepEqual(t, merged[0], composeapi.Stack{Name: "broken", Status: "error", ConfigFiles: "/work/broken/compose.yaml", Reason: "invalid"})
+	assert.Equal(t, merged[1].Status, "running(1)")
+	assert.Equal(t, merged[1].ConfigFiles, "/work/running/compose.yaml,/work/other/compose.yaml")
+	assert.Equal(t, merged[1].Reason, "first\nsecond")
+}
+
 func TestWrapCORSAllowsConfiguredOrigin(t *testing.T) {
 	handler := wrapCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)

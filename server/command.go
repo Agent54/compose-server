@@ -257,6 +257,10 @@ func mergeStacks(existing []composeapi.Stack, discovered []composeapi.Stack) []c
 			// complete set found by discovery so a stopped project variant does not
 			// disappear from the API while another variant is still running.
 			merged[index].ConfigFiles = mergeConfigFiles(merged[index].ConfigFiles, stack.ConfigFiles)
+			// Keep load errors of other variants visible next to the runtime status.
+			if stack.Reason != "" {
+				merged[index].Reason = strings.TrimPrefix(merged[index].Reason+"\n"+stack.Reason, "\n")
+			}
 			continue
 		}
 		merged = append(merged, stack)

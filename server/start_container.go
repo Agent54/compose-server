@@ -80,7 +80,7 @@ func (a *serverApp) loadServiceProject(ctx context.Context, name, path, service 
 	if err != nil {
 		return nil, err
 	}
-	project, err := backend.LoadProject(ctx, composeapi.ProjectLoadOptions{
+	project, err := loadComposeProject(ctx, backend, composeapi.ProjectLoadOptions{
 		WorkingDir: ref.workingDir, ConfigPaths: ref.configPaths, Services: []string{service},
 		Offline: true, ProjectOptionsFns: runtimeProjectLoadOptions(),
 	})

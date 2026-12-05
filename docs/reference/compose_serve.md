@@ -25,6 +25,15 @@ only from the requested directory; the server does not search its parents.
 Existing containers whose configuration labels use an alias of the same files
 retain their ownership.
 
+Discovered folders whose Compose configuration fails to load are listed with
+status `error` and the load error as `Reason`. Actions that need the
+configuration, such as `up`, return that error. Actions on existing containers,
+such as `ps`, `stop` and `down`, still work by project name.
+
+A build context can reference a service that is disabled by a profile, such as
+a shared base image built only through `additional_contexts: {base: service:base}`.
+The base service is built when needed, but no container is created for it.
+
 Compose configurations remain trusted host input. Their env files, includes and
 build contexts use Compose's normal host access; restricting the initial project
 path and guest bind sources does not sandbox those resource reads.

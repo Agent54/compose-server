@@ -171,6 +171,23 @@ func TestDeletedComposeProjectCanBeListedRemovedAndPolledAgain(t *testing.T) {
 	assert.Equal(t, ping.Code, http.StatusOK)
 }
 
+func TestBrokenComposeProjectKeepsContainersVisible(t *testing.T) {
+	app, client, directory := realContainerApp(t, "name: demo\nservices:\n  web:\n    image: test-image\n    depends_on: [missing]\n")
+	path := filepath.Join(directory, "compose.yaml")
+	web := serviceSummary(directory, "web", "1")
+	client.EXPECT().ContainerList(gomock.Any(), gomock.Any()).Return(mobyclient.ContainerListResult{Items: []containertypes.Summary{web}}, nil)
+	client.EXPECT().ContainerInspect(gomock.Any(), web.ID, mobyclient.ContainerInspectOptions{}).Return(mobyclient.ContainerInspectResult{}, nil)
+
+	containers, err := app.psProject(t.Context(), "demo", path, nil, true, nil)
+	assert.NilError(t, err)
+	assert.Equal(t, len(containers), 1)
+	assert.Equal(t, containers[0].Service, "web")
+
+	_, _, err = app.renderProjectConfig(t.Context(), "demo", path, "json")
+	assert.Assert(t, errdefs.IsInvalidParameter(err))
+	assert.ErrorContains(t, err, `undefined service "missing"`)
+}
+
 func TestRemoveStopsWatchAndWaitsForItsMutation(t *testing.T) {
 	client := mocks.NewMockAPIClient(gomock.NewController(t))
 	backend := mocks.NewMockCompose(gomock.NewController(t))
