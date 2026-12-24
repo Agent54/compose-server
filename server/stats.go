@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -360,75 +359,37 @@ func (a *serverApp) projectResources(ctx context.Context, projectName string, re
 	return out, nil
 }
 
-// Resource sampling uses Docker labels and counters; it must not discover projects
-// or load Compose files. Paths select existing containers by their recorded metadata.
+// Resource sampling uses Docker labels and counters; it must not load Compose files on
+// every request. Containers are selected by project name alone; a path is only
+// checked for validity.
 func (a *serverApp) listResourceContainers(ctx context.Context, apiClient mobyclient.APIClient, projectName, requestPath string, all bool, services []string) ([]containertypes.Summary, error) {
 	if projectName == "" {
 		return nil, errdefs.InvalidParameter(fmt.Errorf("project is required"))
 	}
-	paths, err := a.resolveContainerPaths(requestPath)
-	if err != nil {
+	if err := a.validateRequestPaths(requestPath); err != nil {
 		return nil, err
 	}
-	containers, err := listProjectContainers(ctx, apiClient, projectName, all, services)
-	if err != nil || len(paths) == 0 {
-		return containers, err
-	}
-	return slices.DeleteFunc(containers, func(ctr containertypes.Summary) bool {
-		return !a.containerMatchesPaths(ctr.Labels, paths)
-	}), nil
+	return listProjectContainers(ctx, apiClient, projectName, all, services)
 }
 
-func (a *serverApp) resolveContainerPaths(requestPath string) ([]string, error) {
-	paths := splitPathList(requestPath)
-	for i, path := range paths {
-		resolved, err := a.resolvePathValue(a.config.rootDir, path)
-		if err != nil {
-			return nil, err
-		}
-		paths[i], err = filepath.Abs(resolved)
-		if err != nil {
-			return nil, err
+// validateRequestPaths rejects paths a request may not address. Containers are
+// selected by project name, so the paths themselves are not used.
+func (a *serverApp) validateRequestPaths(requestPath string) error {
+	for _, path := range splitPathList(requestPath) {
+		if _, err := a.resolvePathValue(a.config.rootDir, path); err != nil {
+			return err
 		}
 	}
-	return paths, nil
-}
-
-func (a *serverApp) containerMatchesPaths(labels map[string]string, paths []string) bool {
-	// Resolve existing prefixes even when the files are gone. On macOS a
-	// recorded /var path and its canonical /private/var path identify one tree.
-	files, err := a.resolveContainerPaths(labels[composeapi.ConfigFilesLabel])
-	if err != nil {
-		return false
-	}
-	workingDir := ""
-	if labels[composeapi.WorkingDirLabel] != "" {
-		workingDir, _ = a.resolvePathValue(a.config.rootDir, labels[composeapi.WorkingDirLabel])
-	}
-	// Base/override files in one directory must all match. Different roots
-	// represent independent variants of a same-name project and match separately.
-	roots := map[string]bool{}
-	for _, path := range paths {
-		directory := path == workingDir || slices.ContainsFunc(files, func(file string) bool { return path == filepath.Dir(file) })
-		matched := directory || slices.Contains(files, path)
-		root := filepath.Dir(path)
-		if directory {
-			root = path
-		}
-		previous, exists := roots[root]
-		roots[root] = matched && (!exists || previous)
-	}
-	for _, matched := range roots {
-		if matched {
-			return true
-		}
-	}
-	return len(paths) == 0
+	return nil
 }
 
 func listProjectContainers(ctx context.Context, apiClient mobyclient.APIClient, projectName string, all bool, services []string) ([]containertypes.Summary, error) {
 	filters := mobyclient.Filters{}
-	filters.Add("label", fmt.Sprintf("%s=%s", composeapi.ProjectLabel, strings.ToLower(projectName)))
+	if projectName == "" {
+		filters.Add("label", composeapi.ProjectLabel)
+	} else {
+		filters.Add("label", fmt.Sprintf("%s=%s", composeapi.ProjectLabel, strings.ToLower(projectName)))
+	}
 	containers, err := apiClient.ContainerList(ctx, mobyclient.ContainerListOptions{
 		All:     all,
 		Filters: filters,
@@ -446,29 +407,6 @@ func listProjectContainers(ctx context.Context, apiClient mobyclient.APIClient, 
 		}
 	}
 	return filtered, nil
-}
-
-func filterContainersByConfigFiles(containers []containertypes.Summary, configFiles []string) []containertypes.Summary {
-	filtered := make([]containertypes.Summary, 0, len(containers))
-	for _, ctr := range containers {
-		if labelsContainAllConfigFiles(ctr.Labels[composeapi.ConfigFilesLabel], configFiles) {
-			filtered = append(filtered, ctr)
-		}
-	}
-	return filtered
-}
-
-func labelsContainAllConfigFiles(label string, configFiles []string) bool {
-	if label == "" {
-		return false
-	}
-	labelFiles := splitPathList(label)
-	for _, file := range configFiles {
-		if !slices.Contains(labelFiles, file) {
-			return false
-		}
-	}
-	return true
 }
 
 func collectStatsSnapshot(ctx context.Context, apiClient mobyclient.APIClient, osType string, containers []containertypes.Summary) map[string]statsSnapshot {

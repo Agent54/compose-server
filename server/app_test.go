@@ -61,7 +61,7 @@ func TestWatchRequestBuildDefaultsToTrue(t *testing.T) {
 	assert.Equal(t, watchRequestBuild(watchRequest{Build: &disabled}), false)
 }
 
-func TestWatchModeUpOptionsIncludesBuildWhenEnabled(t *testing.T) {
+func TestWatchWholeProjectRunsUpThenWatchWithoutStoppingContainers(t *testing.T) {
 	project := &types.Project{
 		Name: "demo",
 		Services: types.Services{
@@ -69,21 +69,26 @@ func TestWatchModeUpOptionsIncludesBuildWhenEnabled(t *testing.T) {
 			"db":  {Name: "db", Image: "postgres", PullPolicy: types.PullPolicyAlways},
 		},
 	}
-	build := composeapi.BuildOptions{Services: []string{"web"}}
+	backend := mocks.NewMockCompose(gomock.NewController(t))
+	app := newServerApp(serveConfig{}, func(...composepkg.Option) (composeapi.Compose, error) {
+		return backend, nil
+	}, nil)
 
-	withoutBuild := watchModeUpOptions(project, build, nil, []string{"web"}, false, false)
-	assert.Assert(t, withoutBuild.Create.Build == nil)
-	assert.Equal(t, withoutBuild.Start.Watch, true)
-	assert.Equal(t, project.Services["web"].PullPolicy, "")
-	assert.Equal(t, project.Services["db"].PullPolicy, types.PullPolicyAlways)
-
-	withBuild := watchModeUpOptions(project, build, nil, []string{"web"}, true, true)
-	assert.Assert(t, withBuild.Create.Build != nil)
-	assert.DeepEqual(t, withBuild.Create.Build.Services, []string{"web"})
-	assert.Equal(t, withBuild.Create.RemoveOrphans, true)
-	assert.Equal(t, withBuild.Start.Watch, true)
-	assert.Equal(t, project.Services["web"].PullPolicy, types.PullPolicyBuild)
-	assert.Equal(t, project.Services["db"].PullPolicy, types.PullPolicyAlways)
+	gomock.InOrder(
+		backend.EXPECT().Up(gomock.Any(), project, gomock.Any()).DoAndReturn(func(_ context.Context, loaded *types.Project, options composeapi.UpOptions) error {
+			assert.Assert(t, options.Create.Build != nil)
+			assert.Equal(t, options.Create.RemoveOrphans, true)
+			assert.Equal(t, options.Start.Watch, false)
+			assert.Equal(t, loaded.Services["web"].PullPolicy, types.PullPolicyBuild)
+			assert.Equal(t, loaded.Services["db"].PullPolicy, types.PullPolicyAlways)
+			return nil
+		}),
+		backend.EXPECT().Watch(gomock.Any(), project, gomock.Any()).DoAndReturn(func(_ context.Context, _ *types.Project, options composeapi.WatchOptions) error {
+			assert.Assert(t, options.Build != nil)
+			return nil
+		}),
+	)
+	assert.NilError(t, app.watchWholeProject(t.Context(), backend, project, true, true, nil))
 }
 
 func TestAnalogUpCommandIncludesWatchBuildAndRemoveOrphans(t *testing.T) {
@@ -133,6 +138,50 @@ func TestStartContainerTargetsOneContainer(t *testing.T) {
 	assert.Equal(t, resp.Message, "started container demo-web-2")
 }
 
+func TestPSReportsConfiguredTCPPortSeparatelyFromRuntimeBindings(t *testing.T) {
+	f := newMovedFixture(t)
+	dir := filepath.Join(f.root, "demo")
+	writeComposeFile(t, dir, `name: demo
+services:
+  web:
+    image: test-image
+    ports:
+      - "53/udp"
+      - target: 3000
+        app_protocol: https
+      - "9090"
+`)
+	f.backend.EXPECT().Ps(gomock.Any(), "demo", gomock.Any()).Return([]composeapi.ContainerSummary{{
+		Service: "web", Publishers: composeapi.PortPublishers{{TargetPort: 9090, PublishedPort: 49153, Protocol: "tcp"}},
+	}}, nil)
+	rows, err := f.app.psProject(t.Context(), "demo", dir, nil, true, nil)
+	assert.NilError(t, err)
+	assert.Equal(t, len(rows), 1)
+	assert.Equal(t, rows[0].ConfiguredTargetPort, 3000)
+	assert.Equal(t, rows[0].AppProtocol, "https")
+	assert.Equal(t, rows[0].Publishers[0].PublishedPort, 49153)
+}
+
+func TestPSDoesNotTreatExposeAsHostPublishing(t *testing.T) {
+	f := newMovedFixture(t)
+	dir := filepath.Join(f.root, "demo")
+	writeComposeFile(t, dir, `name: demo
+services:
+  web:
+    image: test-image
+    expose: ["3000"]
+`)
+	f.backend.EXPECT().Ps(gomock.Any(), "demo", gomock.Any()).Return([]composeapi.ContainerSummary{{
+		Service: "web", State: containertypes.StateRunning,
+		Publishers: composeapi.PortPublishers{{TargetPort: 3000, Protocol: "tcp"}},
+	}}, nil)
+	rows, err := f.app.psProject(t.Context(), "demo", dir, nil, true, nil)
+	assert.NilError(t, err)
+	assert.Equal(t, len(rows), 1)
+	assert.Equal(t, rows[0].ConfiguredTargetPort, 0)
+	assert.Equal(t, rows[0].AppProtocol, "")
+}
+
 func TestPSUsesKnownComposePathsWithoutDiscovery(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -140,7 +189,6 @@ func TestPSUsesKnownComposePathsWithoutDiscovery(t *testing.T) {
 	}{
 		{"single file", [][]string{{"first/compose.yaml"}}},
 		{"base and override", [][]string{{"first/compose.yaml", "first/compose.override.yaml"}}},
-		{"multiple roots and overrides", [][]string{{"first/compose.yaml", "first/compose.override.yaml"}, {"second/compose.yaml", "second/compose.override.yaml"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			backend := mocks.NewMockCompose(gomock.NewController(t))
@@ -183,11 +231,6 @@ func TestPSUsesKnownComposePathsWithoutDiscovery(t *testing.T) {
 			assert.NilError(t, err)
 			assert.Equal(t, len(containers), len(tc.groups))
 			assert.Equal(t, containers[0].ID, "running-web")
-			if len(tc.groups) > 1 {
-				assert.Equal(t, containers[1].Service, "worker")
-				assert.Equal(t, string(containers[1].State), "uncreated")
-				assert.Equal(t, containers[1].Labels[composeapi.ConfigFilesLabel], strings.Join(paths[2:], ","))
-			}
 		})
 	}
 }

@@ -42,6 +42,9 @@ func (s *composeService) pause(ctx context.Context, projectName string, options 
 		containers = containers.filter(isService(options.Project.ServiceNames()...))
 	}
 
+	containers = containers.filter(func(ctr container.Summary) bool {
+		return ctr.State == container.StateRunning
+	})
 	return forEachContainerConcurrent(ctx, containers, func(ctx context.Context, ctr container.Summary) error {
 		_, err := s.apiClient().ContainerPause(ctx, ctr.ID, client.ContainerPauseOptions{})
 		if err == nil {
@@ -67,6 +70,9 @@ func (s *composeService) unPause(ctx context.Context, projectName string, option
 		containers = containers.filter(isService(options.Project.ServiceNames()...))
 	}
 
+	containers = containers.filter(func(ctr container.Summary) bool {
+		return ctr.State == container.StatePaused
+	})
 	return forEachContainerConcurrent(ctx, containers, func(ctx context.Context, ctr container.Summary) error {
 		_, err := s.apiClient().ContainerUnpause(ctx, ctr.ID, client.ContainerUnpauseOptions{})
 		if err == nil {

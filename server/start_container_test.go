@@ -37,20 +37,6 @@ import (
 	"github.com/docker/compose/v5/server/errdefs"
 )
 
-func TestConfigOwnershipAcceptsCanonicalAliasesButRejectsDifferentFiles(t *testing.T) {
-	root := t.TempDir()
-	file := filepath.Join(root, "compose.yaml")
-	alias := filepath.Join(root, "alias.yaml")
-	other := filepath.Join(root, "other.yaml")
-	assert.NilError(t, os.WriteFile(file, []byte("services: {}"), 0o644))
-	assert.NilError(t, os.WriteFile(other, []byte("services: {}"), 0o644))
-	assert.NilError(t, os.Symlink(file, alias))
-	assert.Assert(t, sameConfigFiles([]string{alias}, []string{file}))
-	assert.Assert(t, !sameConfigFiles([]string{other}, []string{file}))
-	assert.Assert(t, !sameConfigFiles([]string{filepath.Join(root, "missing")}, []string{file}))
-	assert.Assert(t, !sameConfigFiles([]string{alias, other}, []string{file}))
-}
-
 func TestStartUncreatedServiceCreatesAndStartsOnlyOneContainer(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	backend := mocks.NewMockCompose(ctrl)
@@ -77,7 +63,7 @@ func TestStartUncreatedServiceCreatesAndStartsOnlyOneContainer(t *testing.T) {
 	}}
 	backend.EXPECT().LoadProject(gomock.Any(), gomock.Any()).Return(project, nil)
 	gomock.InOrder(
-		client.EXPECT().ContainerList(gomock.Any(), gomock.Any()).Return(mobyclient.ContainerListResult{}, nil),
+		client.EXPECT().ContainerList(gomock.Any(), gomock.Any()).Return(mobyclient.ContainerListResult{}, nil).Times(2),
 		backend.EXPECT().Create(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 			func(_ context.Context, selected *types.Project, options composeapi.CreateOptions) error {
 				assert.Equal(t, len(selected.Services), 1)
@@ -139,20 +125,31 @@ func TestEnsureSingleServiceContainerPreservesExistingReplicas(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			backend := mocks.NewMockCompose(ctrl)
 			client := mocks.NewMockAPIClient(ctrl)
-			project := &types.Project{Name: "demo", ComposeFiles: []string{"/demo/compose.yaml"}, Services: types.Services{"web": {Name: "web"}}}
+			dir := t.TempDir()
+			file := filepath.Join(dir, "compose.yaml")
+			assert.NilError(t, os.WriteFile(file, []byte("name: demo\nservices:\n  web:\n    image: test-image\n"), 0o644))
+			project := &types.Project{Name: "demo", WorkingDir: dir, ComposeFiles: []string{file}, Services: types.Services{"web": {Name: "web"}}}
 			containers := []containertypes.Summary{{ID: "web-2", Labels: map[string]string{
-				composeapi.ServiceLabel: "web", composeapi.ContainerNumberLabel: "2", composeapi.ConfigFilesLabel: "/demo/compose.yaml",
+				composeapi.ProjectLabel: "demo", composeapi.ServiceLabel: "web", composeapi.ContainerNumberLabel: "2", composeapi.ConfigFilesLabel: file,
 			}}}
 			if firstExists {
 				containers = append(containers, containertypes.Summary{ID: "web-1", Labels: map[string]string{
-					composeapi.ServiceLabel: "web", composeapi.ContainerNumberLabel: "1", composeapi.ConfigFilesLabel: "/demo/compose.yaml",
+					composeapi.ProjectLabel: "demo", composeapi.ServiceLabel: "web", composeapi.ContainerNumberLabel: "1", composeapi.ConfigFilesLabel: file,
 				}})
+				backend.EXPECT().Start(gomock.Any(), "demo", gomock.Any()).DoAndReturn(func(_ context.Context, _ string, options composeapi.StartOptions) error {
+					assert.Equal(t, options.ContainerID, "web-1")
+					return nil
+				})
 			}
+			backend.EXPECT().LoadProject(gomock.Any(), gomock.Any()).Return(project, nil)
 			client.EXPECT().ContainerList(gomock.Any(), gomock.Any()).Return(mobyclient.ContainerListResult{Items: containers}, nil)
-			selected, err := ensureSingleServiceContainer(t.Context(), backend, client, project, "web")
+			app := newServerApp(serveConfig{rootDir: dir}, func(...composepkg.Option) (composeapi.Compose, error) {
+				return backend, nil
+			}, func() (statsRuntime, error) { return statsRuntime{client: client}, nil })
+			response, err := app.startContainer(t.Context(), "demo", containerActionRequest{Path: dir, Service: "web"})
 			if firstExists {
 				assert.NilError(t, err)
-				assert.Equal(t, selected.ID, "web-1")
+				assert.Equal(t, response.OK, true)
 			} else {
 				assert.Assert(t, errdefs.IsNotFound(err))
 			}

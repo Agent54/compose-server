@@ -30,7 +30,13 @@ import (
 	"github.com/docker/compose/v5/server/errdefs"
 )
 
+const (
+	maxFinishedBuilds = 50
+	maxBuildMessages  = 5000
+)
+
 type buildRegistry struct {
+	finished       []string
 	mu             sync.Mutex
 	nextID         uint64
 	builds         map[string]*buildRecord
@@ -50,6 +56,15 @@ type buildRecord struct {
 	messages    []sseMessage
 	subscribers map[int]chan sseMessage
 	nextSubID   int
+}
+
+// Clear discarded messages so the backing array cannot retain their strings.
+func (b *buildRecord) appendMessage(msg sseMessage) {
+	if len(b.messages) == maxBuildMessages {
+		b.messages[0] = sseMessage{}
+		b.messages = b.messages[1:]
+	}
+	b.messages = append(b.messages, msg)
 }
 
 type buildSummary struct {
@@ -112,7 +127,7 @@ func (r *buildRegistry) start(project string, services ...string) string {
 		Message: "Build started",
 		Time:    now,
 	}
-	r.builds[buildID].messages = append(r.builds[buildID].messages, startMsg)
+	r.builds[buildID].appendMessage(startMsg)
 	for _, ch := range r.allSubscribers {
 		select {
 		case ch <- startMsg:
@@ -151,7 +166,14 @@ func (r *buildRegistry) finish(buildID string, success bool) {
 		record.status = "failed"
 		finalMessage.Message = "Build failed"
 	}
-	record.messages = append(record.messages, finalMessage)
+	record.appendMessage(finalMessage)
+	r.finished = append(r.finished, buildID)
+	if len(r.finished) > maxFinishedBuilds {
+		oldest := r.finished[0]
+		r.finished = r.finished[1:]
+		delete(r.builds, oldest)
+		r.order = slices.DeleteFunc(r.order, func(id string) bool { return id == oldest })
+	}
 
 	subscribers := make([]chan sseMessage, 0, len(record.subscribers))
 	for id, ch := range record.subscribers {
@@ -354,7 +376,7 @@ func (r *buildRegistry) emit(buildID string, msg sseMessage) {
 		return
 	}
 	msg.BuildID = buildID
-	record.messages = append(record.messages, msg)
+	record.appendMessage(msg)
 	for _, ch := range record.subscribers {
 		select {
 		case ch <- msg:
@@ -411,7 +433,7 @@ func (w *buildStreamWriter) Write(p []byte) (int, error) {
 			Project: w.project,
 			Stream:  w.stream,
 			Source:  composeapi.ResourceCompose,
-			Message: line,
+			Message: strings.Clone(line),
 			Time:    time.Now().UTC(),
 		})
 	}

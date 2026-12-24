@@ -47,11 +47,7 @@ func TestUpExplicitBuildUsesCLIPolicy(t *testing.T) {
 				"builder": {Name: "builder", Build: &types.BuildConfig{Context: "./builder"}, PullPolicy: types.PullPolicyNever},
 				"db":      {Name: "db", Image: "postgres", PullPolicy: types.PullPolicyAlways},
 			}}
-			loads := 1
-			if build {
-				loads++
-			}
-			backend.EXPECT().LoadProject(gomock.Any(), gomock.Any()).Return(project, nil).Times(loads)
+			backend.EXPECT().LoadProject(gomock.Any(), gomock.Any()).Return(project, nil).Times(1)
 			backend.EXPECT().Up(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, loaded *types.Project, options composeapi.UpOptions) error {
 				webPolicy, dependencyPolicy := types.PullPolicyMissing, types.PullPolicyNever
 				if build {
@@ -64,7 +60,7 @@ func TestUpExplicitBuildUsesCLIPolicy(t *testing.T) {
 				}
 				assert.Equal(t, loaded.Services["vscode"].PullPolicy, webPolicy)
 				assert.Equal(t, loaded.Services["builder"].PullPolicy, dependencyPolicy)
-				assert.Equal(t, loaded.Services["db"].PullPolicy, types.PullPolicyAlways)
+				assert.DeepEqual(t, loaded.ServiceNames(), []string{"builder", "vscode"})
 				assert.Equal(t, loaded.Services["vscode"].Build.Context, "./darc-code")
 				assert.Equal(t, *loaded.Services["vscode"].Build.Args["CODE_SERVER_VERSION"], version)
 				assert.DeepEqual(t, options.Create.Services, []string{"vscode"})
@@ -98,7 +94,7 @@ func TestUpBuildHistoryIdentifiesServiceAndRecordsFailure(t *testing.T) {
 				return backend, nil
 			}, nil)
 			project := &types.Project{Name: "darc", Services: types.Services{"vscode": {Name: "vscode", Image: "editor"}}}
-			backend.EXPECT().LoadProject(gomock.Any(), gomock.Any()).Return(project, nil).Times(2)
+			backend.EXPECT().LoadProject(gomock.Any(), gomock.Any()).Return(project, nil).Times(1)
 			var upErr error
 			if fail {
 				upErr = errors.New("Rust download failed")

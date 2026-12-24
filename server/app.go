@@ -19,7 +19,9 @@ package serve
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -36,7 +38,6 @@ import (
 	"github.com/docker/docker/api/server/httputils"
 	containertypes "github.com/moby/moby/api/types/container"
 	mobyclient "github.com/moby/moby/client"
-	"golang.org/x/sync/errgroup"
 
 	composeapi "github.com/docker/compose/v5/pkg/api"
 	composepkg "github.com/docker/compose/v5/pkg/compose"
@@ -62,6 +63,10 @@ type serverApp struct {
 	logs         *logRegistry
 	execs        *execRegistry
 	builds       *buildRegistry
+	routes       routeCatalog
+	warnf        func(string, ...any)
+	warnedMu     sync.Mutex
+	warned       map[string]struct{}
 	listOverride func(context.Context, composeapi.ListOptions) ([]composeapi.Stack, error)
 }
 
@@ -73,6 +78,9 @@ type upRequest struct {
 	Watch         bool     `json:"watch,omitempty"`
 	RemoveOrphans bool     `json:"removeOrphans,omitempty"`
 	Async         bool     `json:"async,omitempty"`
+	// additive restricts creation to missing resources so automatic startup
+	// never removes or recreates existing containers, networks, or volumes.
+	additive bool
 }
 
 type watchRequest struct {
@@ -127,6 +135,8 @@ type actionResponse struct {
 	BuildID     string `json:"buildId,omitempty"`
 	BuildURL    string `json:"buildUrl,omitempty"`
 	Message     string `json:"message,omitempty"`
+	// Moved is set when containers refer to Compose files that no longer exist.
+	Moved *movedProject `json:"moved,omitempty"`
 }
 
 type projectLoadRef struct {
@@ -159,7 +169,7 @@ func (a *serverApp) shutdown(statusf func(string, ...any)) {
 			statusf("Stopping %d active watch resource(s)...\n", count)
 		}
 	}
-	_ = a.watches.stopAll()
+	a.watches.stopAll()
 }
 
 func (a *serverApp) listStacks(ctx context.Context, options composeapi.ListOptions) ([]composeapi.Stack, error) {
@@ -174,24 +184,136 @@ func (a *serverApp) listStacks(ctx context.Context, options composeapi.ListOptio
 	if err != nil {
 		return nil, err
 	}
-	discoveredProjects, failures, err := a.discoverMergedProjects(ctx, backend)
+	projects, failures, err := a.discoverProjects(ctx, backend)
 	if err != nil {
 		return nil, err
 	}
-	discovered := make([]composeapi.Stack, 0, len(discoveredProjects)+len(failures))
-	for _, project := range discoveredProjects {
-		discovered = append(discovered, composepkg.StackForLoadedProject(project, "uncreated"))
+	owners := a.indexExistingStacks(existing)
+	discovered := make([]composeapi.Stack, 0, len(projects)+len(failures))
+	for _, copies := range projectsByName(projects, owners) {
+		if owner, ok := owners.byName[copies[0].Name]; ok && owner.present && canonicalPath(projectDir(copies[0])) != owner.dir {
+			// The running owner's files still exist on disk (e.g. temporarily invalid YAML),
+			// so other discovered checkouts must report a duplicate diagnostic without
+			// taking over the stack's ConfigFiles.
+			dirs := []string{owner.dir}
+			for _, project := range copies {
+				dirs = append(dirs, projectDir(project))
+			}
+			discovered = append(discovered, composeapi.Stack{
+				Name:   copies[0].Name,
+				Status: "error",
+				Reason: duplicateProjectReasonDirs(copies[0].Name, dirs),
+			})
+			continue
+		}
+		stack := composepkg.StackForLoadedProject(copies[0], "uncreated")
+		if len(copies) > 1 {
+			stack.Reason = duplicateProjectReason(copies)
+		}
+		discovered = append(discovered, stack)
 	}
-	// Failures come last so a loadable variant of the same project keeps its status.
+	// Failures come last so a loadable directory of the same name keeps its status.
+	// When a broken directory already owns an existing stack (e.g. its explicit
+	// `name:` could not be parsed), attribute the failure to that owner stack.
 	for _, failure := range failures {
-		discovered = append(discovered, failure.stack())
+		stack := failure.stack()
+		if ownerName, ok := owners.byDir[canonicalPath(failure.dir)]; ok {
+			stack.ID = ownerName
+			stack.Name = ownerName
+		}
+		discovered = append(discovered, stack)
 	}
+	a.markMovedStacks(existing, discovered)
 	stacks := mergeStacks(existing, discovered)
-	watching := a.watches.snapshot()
+	watches := a.watches.projectStates()
 	for i := range stacks {
-		_, stacks[i].Watching = watching[stacks[i].Name]
+		state := watches[stacks[i].Name]
+		stacks[i].Watching = len(state.scopes) > 0
+		stacks[i].WatchingServices = state.services
+		stacks[i].Watches = state.scopes
 	}
 	return stacks, nil
+}
+
+type existingOwner struct {
+	name    string
+	dir     string
+	present bool
+}
+
+// existingOwnerIndex is a request-local lookup of existing stacks by project
+// name and canonical directory so /ls resolves ownership once per request.
+type existingOwnerIndex struct {
+	byName map[string]existingOwner
+	byDir  map[string]string
+}
+
+func (a *serverApp) indexExistingStacks(existing []composeapi.Stack) existingOwnerIndex {
+	idx := existingOwnerIndex{
+		byName: make(map[string]existingOwner, len(existing)),
+		byDir:  make(map[string]string, len(existing)),
+	}
+	for _, stack := range existing {
+		if stack.ConfigFiles == "" {
+			continue
+		}
+		labels := map[string]string{composeapi.ConfigFilesLabel: stack.ConfigFiles}
+		dir := a.containerProjectDir(labels)
+		present := len(a.missingComposeFiles(labels)) == 0
+		idx.byName[stack.Name] = existingOwner{name: stack.Name, dir: dir, present: present}
+		if dir != "" {
+			idx.byDir[dir] = stack.Name
+		}
+	}
+	return idx
+}
+
+// projectsByName groups discovered projects by name. A name belongs to one
+// directory; when several declare it, the directory that created the existing
+// containers comes first, otherwise the first one found.
+func projectsByName(projects []*types.Project, owners existingOwnerIndex) [][]*types.Project {
+	var names []string
+	byName := map[string][]*types.Project{}
+	for _, project := range projects {
+		if _, ok := byName[project.Name]; !ok {
+			names = append(names, project.Name)
+		}
+		byName[project.Name] = append(byName[project.Name], project)
+	}
+	grouped := make([][]*types.Project, 0, len(names))
+	for _, name := range names {
+		copies := byName[name]
+		if len(copies) > 1 {
+			if owner, ok := owners.byName[name]; ok && owner.dir != "" {
+				slices.SortStableFunc(copies, func(left, right *types.Project) int {
+					owns := func(project *types.Project) int {
+						if canonicalPath(projectDir(project)) == owner.dir {
+							return 0
+						}
+						return 1
+					}
+					return owns(left) - owns(right)
+				})
+			}
+		}
+		grouped = append(grouped, copies)
+	}
+	return grouped
+}
+
+func duplicateProjectReason(copies []*types.Project) string {
+	dirs := make([]string, 0, len(copies))
+	for _, project := range copies {
+		dirs = append(dirs, projectDir(project))
+	}
+	return duplicateProjectReasonDirs(copies[0].Name, dirs)
+}
+
+func duplicateProjectReasonDirs(name string, dirs []string) string {
+	return fmt.Sprintf(
+		"project name %q is declared by more than one directory: %s. Give the copies their own name, e.g. `name: %s${%s--local}`",
+		name, strings.Join(dirs, ", "), name, projectSuffixEnv,
+	)
 }
 
 func (a *serverApp) upProject(ctx context.Context, req upRequest) (actionResponse, error) {
@@ -199,16 +321,26 @@ func (a *serverApp) upProject(ctx context.Context, req upRequest) (actionRespons
 		return a.upWatchProject(ctx, req)
 	}
 
-	projects, backend, projectName, err := a.resolveUpProjects(ctx, req.Project, req.Path)
+	scope, err := a.resolveUp(ctx, req.Project, req.Path, req.Services)
 	if err != nil {
 		return actionResponse{}, err
 	}
-	projects, err = filterProjectVariantsByServices(projects, req.Services)
-	if err != nil {
-		return actionResponse{}, err
+	if scope.project == nil {
+		if req.Build {
+			return actionResponse{}, errComposeFilesMissing(scope.moved)
+		}
+		return a.startMovedContainers(ctx, scope)
 	}
+	project, backend := scope.project, scope.backend
 
-	unlock, err := a.lockProjectMutation(ctx, projectName)
+	var serviceReqs []lockRequest
+	if len(req.Services) > 0 {
+		serviceReqs, err = a.serviceDependencyLockRequests(ctx, project, req.Services, true)
+		if err != nil {
+			return actionResponse{}, err
+		}
+	}
+	unlock, err := a.lockProjectForCreate(ctx, project, serviceReqs)
 	if err != nil {
 		return actionResponse{}, err
 	}
@@ -221,7 +353,7 @@ func (a *serverApp) upProject(ctx context.Context, req upRequest) (actionRespons
 
 	var buildID string
 	if req.Build {
-		buildID, backend, projects, err = a.prepareUpBuild(ctx, req, projectName, projects)
+		buildID, backend, err = a.prepareUpBuild(req, project)
 		if err != nil {
 			return actionResponse{}, err
 		}
@@ -229,10 +361,8 @@ func (a *serverApp) upProject(ctx context.Context, req upRequest) (actionRespons
 
 	resp := actionResponse{
 		OK:          true,
-		Project:     projectName,
-		ConfigFiles: strings.Join(uniqueProjectConfigFiles(projects), ","),
-		Watching:    req.Watch,
-		WatchURL:    watchURL(projectName, req.Watch),
+		Project:     project.Name,
+		ConfigFiles: strings.Join(project.ComposeFiles, ","),
 		BuildID:     buildID,
 		BuildURL:    buildURL(buildID),
 	}
@@ -242,12 +372,12 @@ func (a *serverApp) upProject(ctx context.Context, req upRequest) (actionRespons
 		runCtx := context.WithoutCancel(ctx)
 		go func() {
 			defer unlock()
-			_ = a.executeUpProjects(runCtx, backend, projects, projectName, buildID, req)
+			_ = a.executeUp(runCtx, backend, project, buildID, req)
 		}()
 		return resp, nil
 	}
 
-	if upErr := a.executeUpProjects(ctx, backend, projects, projectName, buildID, req); upErr != nil {
+	if upErr := a.executeUp(ctx, backend, project, buildID, req); upErr != nil {
 		return actionResponse{}, upErr
 	}
 
@@ -255,88 +385,77 @@ func (a *serverApp) upProject(ctx context.Context, req upRequest) (actionRespons
 }
 
 func (a *serverApp) upWatchProject(ctx context.Context, req upRequest) (actionResponse, error) {
-	projectName, projects, configFiles, err := a.resolveUpWatchProjects(ctx, req.Project, req.Path, req.Services)
+	scope, err := a.resolveUp(ctx, req.Project, req.Path, req.Services)
 	if err != nil {
 		return actionResponse{}, err
 	}
-	for _, project := range projects {
-		prepareProjectForWatch(project)
+	return a.watchScope(ctx, scope, req.Build, req.RemoveOrphans)
+}
+
+func (a *serverApp) watchScope(ctx context.Context, scope *upScope, build, removeOrphans bool) (actionResponse, error) {
+	project := scope.project
+	if project == nil {
+		return actionResponse{}, errComposeFilesMissing(scope.moved)
 	}
-	if err := a.startWatch(projectName, projects, req.Services, req.Build, req.RemoveOrphans); err != nil {
+	if err := a.ensureProjectOwnership(ctx, project); err != nil {
+		return actionResponse{}, err
+	}
+	prepareProjectForWatch(project)
+	if err := a.startWatch(project, scope.services, build, removeOrphans); err != nil {
 		return actionResponse{}, err
 	}
 	return actionResponse{
 		OK:          true,
-		Project:     projectName,
-		ConfigFiles: configFiles,
+		Project:     project.Name,
+		ConfigFiles: strings.Join(project.ComposeFiles, ","),
 		Watching:    true,
-		WatchURL:    watchURL(projectName, true),
+		WatchURL:    watchURL(a.watchTargetFor(project, scope.services).key(), true),
 	}, nil
 }
 
-func (a *serverApp) prepareUpBuild(ctx context.Context, req upRequest, projectName string, projects []*types.Project) (string, composeapi.Compose, []*types.Project, error) {
-	var buildServices []string
-	for _, project := range projects {
-		buildServices = append(buildServices, serviceSelection(project, req.Services)...)
-	}
-	buildID := a.builds.start(projectName, buildServices...)
-	backend, err := a.instrumentedBuildBackend(buildID, projectName)
+func (a *serverApp) prepareUpBuild(req upRequest, project *types.Project) (string, composeapi.Compose, error) {
+	buildID := a.builds.start(project.Name, serviceSelection(project, req.Services)...)
+	backend, err := a.instrumentedBuildBackend(buildID, project.Name)
 	if err != nil {
 		a.builds.finish(buildID, false)
-		return "", nil, nil, err
+		return "", nil, err
 	}
-	projects, _, err = a.resolveProjectVariantsWithBackend(ctx, backend, req.Project, req.Path)
-	if err != nil {
-		a.builds.finish(buildID, false)
-		return "", nil, nil, err
-	}
-	projects, err = filterProjectVariantsByServices(projects, req.Services)
-	if err != nil {
-		a.builds.finish(buildID, false)
-		return "", nil, nil, err
-	}
-	return buildID, backend, projects, nil
+	return buildID, backend, nil
 }
 
-func (a *serverApp) executeUpProjects(ctx context.Context, backend composeapi.Compose, projects []*types.Project, projectName, buildID string, req upRequest) error {
+func (a *serverApp) executeUp(ctx context.Context, backend composeapi.Compose, project *types.Project, buildID string, req upRequest) error {
 	var upErr error
-	for _, project := range projects {
-		services, ok := servicesForProject(project, req.Services)
-		if !ok {
-			continue
-		}
-		var buildPtr *composeapi.BuildOptions
-		if req.Build {
-			prepareProjectForBuild(project)
-			build := a.newBuildOptionsForServices(project, services)
-			buildPtr = &build
-		}
-		runErr := backend.Up(ctx, project, composeapi.UpOptions{
-			Create: composeapi.CreateOptions{
-				Build:                buildPtr,
-				Services:             services,
-				RemoveOrphans:        req.RemoveOrphans,
-				Recreate:             composeapi.RecreateDiverged,
-				RecreateDependencies: composeapi.RecreateDiverged,
-				Inherit:              true,
-			},
-			Start: composeapi.StartOptions{
-				Project:  project,
-				Services: services,
-			},
-		})
-		if runErr != nil {
-			upErr = runErr
-			break
-		}
+	if len(req.Services) > 0 {
+		upErr = a.upServices(ctx, backend, project, req.Services, req.Build, req.additive)
+	} else {
+		upErr = a.upWholeProject(ctx, backend, project, req.Build, req.RemoveOrphans)
 	}
 	if buildID != "" {
 		if upErr != nil {
-			_, _ = fmt.Fprintf(a.builds.writer(buildID, projectName, "stderr"), "%v\n", upErr)
+			_, _ = fmt.Fprintf(a.builds.writer(buildID, project.Name, "stderr"), "%v\n", upErr)
 		}
 		a.builds.finish(buildID, upErr == nil)
 	}
+	a.invalidateRouteCache()
 	return upErr
+}
+
+func (a *serverApp) upWholeProject(ctx context.Context, backend composeapi.Compose, project *types.Project, build, removeOrphans bool) error {
+	options := composeapi.UpOptions{
+		Create: composeapi.CreateOptions{
+			RemoveOrphans:        removeOrphans,
+			Recreate:             composeapi.RecreateDiverged,
+			RecreateDependencies: composeapi.RecreateDiverged,
+			Inherit:              true,
+		},
+		Start: composeapi.StartOptions{Project: project},
+	}
+	if build {
+		prepareProjectForBuild(project)
+		buildOptions := a.newBuildOptionsForServices(project, nil)
+		options.Create.Build = &buildOptions
+	}
+	return backend.Up(ctx, project, options)
 }
 
 func (a *serverApp) instrumentedBuildBackend(buildID, projectName string) (composeapi.Compose, error) {
@@ -384,31 +503,15 @@ func (a *serverApp) renderProjectConfig(ctx context.Context, projectName, reques
 }
 
 func (a *serverApp) restartWatch(ctx context.Context, projectName string, req watchRequest) (actionResponse, error) {
-	projects, configFiles, err := a.resolveWatchProjects(ctx, projectName, req.Path, req.Services)
+	scope, err := a.resolveUp(ctx, projectName, req.Path, req.Services)
 	if err != nil {
 		return actionResponse{}, err
 	}
-	for _, project := range projects {
-		prepareProjectForWatch(project)
-	}
-	if err := a.startWatch(projectName, projects, req.Services, watchRequestBuild(req), false); err != nil {
-		return actionResponse{}, err
-	}
-	return actionResponse{
-		OK:          true,
-		Project:     projectName,
-		ConfigFiles: configFiles,
-		Watching:    true,
-		WatchURL:    watchURL(projectName, true),
-	}, nil
+	return a.watchScope(ctx, scope, watchRequestBuild(req), false)
 }
 
 func (a *serverApp) startProject(ctx context.Context, projectName string, req projectActionRequest) (actionResponse, error) {
-	projects, backend, name, err := a.resolveActionProjects(ctx, projectName, req.Path)
-	if err != nil {
-		return actionResponse{}, err
-	}
-	projects, err = filterProjectVariantsByServices(projects, req.Services)
+	scope, err := a.resolveActionScope(ctx, projectName, req.Path, req.Services)
 	if err != nil {
 		return actionResponse{}, err
 	}
@@ -416,24 +519,31 @@ func (a *serverApp) startProject(ctx context.Context, projectName string, req pr
 	if err != nil {
 		return actionResponse{}, err
 	}
-	unlock, err := a.lockProjectMutation(ctx, name)
+	unlock, err := a.lockForStart(ctx, scope, req.Path)
 	if err != nil {
 		return actionResponse{}, err
 	}
 	defer unlock()
-	for _, project := range projects {
-		services, _ := servicesForProject(project, req.Services)
-		if err := backend.Start(ctx, name, composeapi.StartOptions{
+	for _, target := range scope.targets {
+		project := target.project
+		if project != nil && len(target.services) > 0 {
+			// Compose starts everything in the project it is given.
+			if project, err = project.WithSelectedServices(target.services); err != nil {
+				return actionResponse{}, err
+			}
+		}
+		if err := scope.backend.Start(ctx, scope.name, composeapi.StartOptions{
 			Project:     project,
-			AttachTo:    services,
-			Services:    services,
+			AttachTo:    target.services,
+			Services:    target.services,
 			Wait:        req.Wait,
 			WaitTimeout: waitTimeout,
 		}); err != nil {
-			return actionResponse{}, err
+			return actionResponse{}, withMovedProject(err, scope.moved)
 		}
 	}
-	return a.actionResult(projects[0], name, ""), nil
+	a.invalidateRouteCache()
+	return scope.result(""), nil
 }
 
 func (a *serverApp) startContainer(ctx context.Context, projectName string, req containerActionRequest) (actionResponse, error) {
@@ -461,28 +571,31 @@ func (a *serverApp) startContainer(ctx context.Context, projectName string, req 
 		}
 	}
 
-	unlock, err := a.lockProjectMutation(ctx, name)
+	ctr, err := a.resolveTargetContainer(ctx, runtime.client, name, req.Container, "", 0)
+	if err != nil {
+		return actionResponse{}, err
+	}
+	unlock, err := a.lockContainerMutation(ctx, name, project, req.Path, ctr)
 	if err != nil {
 		return actionResponse{}, err
 	}
 	defer unlock()
-	ctr, err := a.resolveTargetContainer(ctx, runtime.client, name, project, req.Path, req.Container, "", 0)
-	if err != nil {
-		return actionResponse{}, err
+	var moved *movedProject
+	if project == nil {
+		moved = a.movedContainers([]containertypes.Summary{ctr})
 	}
 	if _, err := runtime.client.ContainerStart(ctx, ctr.ID, mobyclient.ContainerStartOptions{}); err != nil {
-		return actionResponse{}, err
+		return actionResponse{}, withMovedProject(err, moved)
 	}
+	a.invalidateRouteCache()
 
-	return a.actionResult(project, name, fmt.Sprintf("started container %s", containerDisplayName(ctr))), nil
+	resp := a.actionResult(project, name, fmt.Sprintf("started container %s", containerDisplayName(ctr)))
+	resp.Moved = moved
+	return resp, nil
 }
 
 func (a *serverApp) stopProject(ctx context.Context, projectName string, req projectActionRequest) (actionResponse, error) {
-	projects, backend, name, err := a.resolveActionProjects(ctx, projectName, req.Path)
-	if err != nil {
-		return actionResponse{}, err
-	}
-	projects, err = filterProjectVariantsByServices(projects, req.Services)
+	scope, err := a.resolveActionScope(ctx, projectName, req.Path, req.Services)
 	if err != nil {
 		return actionResponse{}, err
 	}
@@ -490,30 +603,31 @@ func (a *serverApp) stopProject(ctx context.Context, projectName string, req pro
 	if err != nil {
 		return actionResponse{}, err
 	}
-	unlock, err := a.lockProjectMutation(ctx, name)
+	// Stop only watches covering the requested services; unrelated service watches keep running.
+	a.watches.stop(scope.name, req.Services)
+	unlock, err := a.lockProjectMutation(ctx, scope.name, scope.keys...)
 	if err != nil {
 		return actionResponse{}, err
 	}
 	defer unlock()
-	for _, project := range projects {
-		services, _ := servicesForProject(project, req.Services)
-		if err := backend.Stop(ctx, name, composeapi.StopOptions{
-			Project:  project,
-			Services: services,
+	if err := a.verifyActionScopeOwnership(ctx, scope, req.Path); err != nil {
+		return actionResponse{}, err
+	}
+	for _, target := range scope.targets {
+		if err := scope.backend.Stop(ctx, scope.name, composeapi.StopOptions{
+			Project:  target.project,
+			Services: target.services,
 			Timeout:  timeout,
 		}); err != nil {
-			return actionResponse{}, err
+			return actionResponse{}, withMovedProject(err, scope.moved)
 		}
 	}
-	return a.actionResult(projects[0], name, ""), nil
+	a.invalidateRouteCache()
+	return scope.result(""), nil
 }
 
 func (a *serverApp) restartProject(ctx context.Context, projectName string, req projectActionRequest) (actionResponse, error) {
-	projects, backend, name, err := a.resolveActionProjects(ctx, projectName, req.Path)
-	if err != nil {
-		return actionResponse{}, err
-	}
-	projects, err = filterProjectVariantsByServices(projects, req.Services)
+	scope, err := a.resolveActionScope(ctx, projectName, req.Path, req.Services)
 	if err != nil {
 		return actionResponse{}, err
 	}
@@ -521,31 +635,30 @@ func (a *serverApp) restartProject(ctx context.Context, projectName string, req 
 	if err != nil {
 		return actionResponse{}, err
 	}
-	unlock, err := a.lockProjectMutation(ctx, name)
+	unlock, err := a.lockProjectMutation(ctx, scope.name, scope.keys...)
 	if err != nil {
 		return actionResponse{}, err
 	}
 	defer unlock()
-	for _, project := range projects {
-		services, _ := servicesForProject(project, req.Services)
-		if err := backend.Restart(ctx, name, composeapi.RestartOptions{
-			Project:  project,
-			Services: services,
+	if err := a.verifyActionScopeOwnership(ctx, scope, req.Path); err != nil {
+		return actionResponse{}, err
+	}
+	for _, target := range scope.targets {
+		if err := scope.backend.Restart(ctx, scope.name, composeapi.RestartOptions{
+			Project:  target.project,
+			Services: target.services,
 			Timeout:  timeout,
 			NoDeps:   req.NoDeps,
 		}); err != nil {
-			return actionResponse{}, err
+			return actionResponse{}, withMovedProject(err, scope.moved)
 		}
 	}
-	return a.actionResult(projects[0], name, ""), nil
+	a.invalidateRouteCache()
+	return scope.result(""), nil
 }
 
 func (a *serverApp) downProject(ctx context.Context, projectName string, req projectActionRequest) (actionResponse, error) {
-	projects, backend, name, err := a.resolveActionProjects(ctx, projectName, req.Path)
-	if err != nil {
-		return actionResponse{}, err
-	}
-	projects, err = filterProjectVariantsByServices(projects, req.Services)
+	scope, err := a.resolveActionScope(ctx, projectName, req.Path, req.Services)
 	if err != nil {
 		return actionResponse{}, err
 	}
@@ -553,26 +666,29 @@ func (a *serverApp) downProject(ctx context.Context, projectName string, req pro
 	if err != nil {
 		return actionResponse{}, err
 	}
-	a.stopWatch(name)
-	unlock, err := a.lockProjectMutation(ctx, name)
+	a.watches.stop(scope.name, req.Services)
+	unlock, err := a.lockProjectMutation(ctx, scope.name, scope.keys...)
 	if err != nil {
 		return actionResponse{}, err
 	}
 	defer unlock()
-	for _, project := range projects {
-		services, _ := servicesForProject(project, req.Services)
-		if err := backend.Down(ctx, name, composeapi.DownOptions{
+	if err := a.verifyActionScopeOwnership(ctx, scope, req.Path); err != nil {
+		return actionResponse{}, err
+	}
+	for _, target := range scope.targets {
+		if err := scope.backend.Down(ctx, scope.name, composeapi.DownOptions{
 			RemoveOrphans: req.RemoveOrphans,
-			Project:       project,
+			Project:       target.project,
 			Timeout:       timeout,
 			Images:        req.Images,
 			Volumes:       req.Volumes,
-			Services:      services,
+			Services:      target.services,
 		}); err != nil {
-			return actionResponse{}, err
+			return actionResponse{}, withMovedProject(err, scope.moved)
 		}
 	}
-	return a.actionResult(projects[0], name, ""), nil
+	a.invalidateRouteCache()
+	return scope.result(""), nil
 }
 
 func (a *serverApp) rmProject(ctx context.Context, projectName string, req rmRequest) (actionResponse, error) {
@@ -580,77 +696,108 @@ func (a *serverApp) rmProject(ctx context.Context, projectName string, req rmReq
 }
 
 func (a *serverApp) pauseProject(ctx context.Context, projectName string, req projectActionRequest) (actionResponse, error) {
-	project, backend, name, err := a.resolveActionProject(ctx, projectName, req.Path)
+	scope, err := a.resolveContainerScope(ctx, projectName, req.Path, req.Services)
 	if err != nil {
 		return actionResponse{}, err
 	}
-	unlock, err := a.lockProjectMutation(ctx, name)
+	unlock, err := a.lockProjectMutation(ctx, scope.name, scope.keys...)
 	if err != nil {
 		return actionResponse{}, err
 	}
 	defer unlock()
-	if err := backend.Pause(ctx, name, composeapi.PauseOptions{
-		Project:  project,
-		Services: req.Services,
-	}); err != nil {
+	if err := a.verifyActionScopeOwnership(ctx, scope, req.Path); err != nil {
 		return actionResponse{}, err
 	}
-	return a.actionResult(project, name, "pause freezes container processes in place; stop asks them to exit and leaves the containers stopped"), nil
+	for _, target := range scope.targets {
+		if err := scope.backend.Pause(ctx, scope.name, composeapi.PauseOptions{
+			Project:  target.project,
+			Services: target.services,
+		}); err != nil {
+			return actionResponse{}, withMovedProject(err, scope.moved)
+		}
+	}
+	a.invalidateRouteCache()
+	return scope.result("pause freezes container processes in place; stop asks them to exit and leaves the containers stopped"), nil
 }
 
 func (a *serverApp) unpauseProject(ctx context.Context, projectName string, req projectActionRequest) (actionResponse, error) {
-	project, backend, name, err := a.resolveActionProject(ctx, projectName, req.Path)
+	scope, err := a.resolveContainerScope(ctx, projectName, req.Path, req.Services)
 	if err != nil {
 		return actionResponse{}, err
 	}
-	unlock, err := a.lockProjectMutation(ctx, name)
+	unlock, err := a.lockProjectMutation(ctx, scope.name, scope.keys...)
 	if err != nil {
 		return actionResponse{}, err
 	}
 	defer unlock()
-	if err := backend.UnPause(ctx, name, composeapi.PauseOptions{
-		Project:  project,
-		Services: req.Services,
-	}); err != nil {
+	if err := a.verifyActionScopeOwnership(ctx, scope, req.Path); err != nil {
 		return actionResponse{}, err
 	}
-	return a.actionResult(project, name, ""), nil
+	for _, target := range scope.targets {
+		if err := scope.backend.UnPause(ctx, scope.name, composeapi.PauseOptions{
+			Project:  target.project,
+			Services: target.services,
+		}); err != nil {
+			return actionResponse{}, withMovedProject(err, scope.moved)
+		}
+	}
+	a.invalidateRouteCache()
+	return scope.result(""), nil
 }
 
 func (a *serverApp) killProject(ctx context.Context, projectName string, req projectActionRequest) (actionResponse, error) {
-	project, backend, name, err := a.resolveActionProject(ctx, projectName, req.Path)
+	scope, err := a.resolveContainerScope(ctx, projectName, req.Path, req.Services)
 	if err != nil {
 		return actionResponse{}, err
 	}
-	unlock, err := a.lockProjectMutation(ctx, name)
+	unlock, err := a.lockProjectMutation(ctx, scope.name, scope.keys...)
 	if err != nil {
 		return actionResponse{}, err
 	}
 	defer unlock()
-	if err := backend.Kill(ctx, name, composeapi.KillOptions{
-		RemoveOrphans: req.RemoveOrphans,
-		Project:       project,
-		Services:      req.Services,
-		Signal:        req.Signal,
-	}); err != nil {
+	if err := a.verifyActionScopeOwnership(ctx, scope, req.Path); err != nil {
 		return actionResponse{}, err
 	}
-	return a.actionResult(project, name, ""), nil
+	idle := 0
+	for _, target := range scope.targets {
+		err := scope.backend.Kill(ctx, scope.name, composeapi.KillOptions{
+			RemoveOrphans: req.RemoveOrphans,
+			Project:       target.project,
+			Services:      target.services,
+			Signal:        req.Signal,
+		})
+		if errors.Is(err, composeapi.ErrNoResources) {
+			// Only fail when no part of the project has running containers.
+			idle++
+			if idle < len(scope.targets) {
+				continue
+			}
+		}
+		if err != nil {
+			return actionResponse{}, withMovedProject(err, scope.moved)
+		}
+	}
+	a.invalidateRouteCache()
+	return scope.result(""), nil
 }
 
 func (a *serverApp) commitProject(ctx context.Context, projectName string, req commitRequest) (actionResponse, error) {
 	if req.Service == "" {
 		return actionResponse{}, errdefs.InvalidParameter(fmt.Errorf("service is required"))
 	}
-	_, backend, name, err := a.resolveActionProject(ctx, projectName, req.Path)
+	scope, err := a.resolveContainerScope(ctx, projectName, req.Path, []string{req.Service})
 	if err != nil {
 		return actionResponse{}, err
 	}
-	unlock, err := a.lockProjectMutation(ctx, name)
+	name, backend := scope.name, scope.backend
+	unlock, err := a.lockProjectMutation(ctx, name, scope.keys...)
 	if err != nil {
 		return actionResponse{}, err
 	}
 	defer unlock()
+	if err := a.verifyActionScopeOwnership(ctx, scope, req.Path); err != nil {
+		return actionResponse{}, err
+	}
 	pause := true
 	if req.Pause != nil {
 		pause = *req.Pause
@@ -699,14 +846,18 @@ func (a *serverApp) psProject(ctx context.Context, projectName string, path stri
 	if project != nil && (includeAll || len(containers) == 0) {
 		containers = mergeProjectContainers(containers, parsedProjectContainers(project, services))
 	}
-	if project == nil && path != "" {
-		paths, err := a.resolveContainerPaths(path)
-		if err != nil {
-			return nil, err
+	if project != nil {
+		for i := range containers {
+			ctr := &containers[i]
+			// Exposed ports are reachable through the gateway without a host binding.
+			for _, port := range project.Services[ctr.Service].Ports {
+				if port.Protocol == "" || port.Protocol == "tcp" {
+					ctr.ConfiguredTargetPort = int(port.Target)
+					ctr.AppProtocol = strings.ToLower(strings.TrimSpace(port.AppProtocol))
+					break
+				}
+			}
 		}
-		containers = slices.DeleteFunc(containers, func(ctr composeapi.ContainerSummary) bool {
-			return !a.containerMatchesPaths(ctr.Labels, paths)
-		})
 	}
 	if len(statuses) > 0 {
 		containers = filterByStatus(containers, statuses)
@@ -774,10 +925,10 @@ func (a *serverApp) streamLogs(ctx context.Context, projectName string, req logs
 		return err
 	}
 	consumer := &sseLogConsumer{
-		project: projectName,
+		project: name,
 		stream:  stream,
 	}
-	ch, unsubscribe := a.logs.subscribe(projectName)
+	ch, unsubscribe := a.logs.subscribe(name)
 	defer unsubscribe()
 	done := make(chan struct{})
 	defer close(done)
@@ -810,46 +961,29 @@ func (a *serverApp) streamLogs(ctx context.Context, projectName string, req logs
 	})
 }
 
+// resolvePSProject resolves a project for requests that only read or address
+// existing containers. Docker still has the containers after the Compose files
+// are deleted, broken or duplicated, so they stay addressable by project name.
 func (a *serverApp) resolvePSProject(ctx context.Context, projectName, requestPath string) (*types.Project, composeapi.Compose, string, error) {
 	backend, err := a.backend()
 	if err != nil {
 		return nil, nil, "", err
 	}
-	if requestPath != "" {
-		projects, name, err := a.resolveProjectVariantsWithBackend(ctx, backend, projectName, requestPath)
-		if err != nil {
-			if projectName != "" && (os.IsNotExist(err) || errdefs.IsNotFound(err) || isProjectLoadError(err)) {
-				// Docker still has the project's containers after its files are
-				// deleted or broken. Keep them visible so they can be stopped or removed.
-				if _, pathErr := a.resolveContainerPaths(requestPath); pathErr != nil {
-					return nil, nil, "", pathErr
-				}
-				return nil, backend, projectName, nil
-			}
-			return nil, nil, "", err
-		}
-		var project *types.Project
-		for _, variant := range projects {
-			project = mergeLoadedProjects(project, variant)
-		}
-		return project, backend, name, nil
-	}
-	if projectName == "" {
-		return nil, nil, "", errdefs.InvalidParameter(fmt.Errorf("project is required"))
-	}
-
-	project, err := a.findMergedProjectByName(ctx, backend, projectName)
-	if err != nil && !errdefs.IsNotFound(err) && !isProjectLoadError(err) {
+	if err := a.validateRequestPaths(requestPath); err != nil {
 		return nil, nil, "", err
 	}
+	project, err := a.resolveLoadedProject(ctx, backend, projectName, requestPath)
 	if err != nil {
-		project = nil
+		if projectName != "" && (isComposeUnavailable(err) || errdefs.IsConflict(err)) {
+			return nil, backend, projectName, nil
+		}
+		return nil, nil, "", err
 	}
-	return project, backend, projectName, nil
+	return project, backend, project.Name, nil
 }
 
 func (a *serverApp) topProject(ctx context.Context, projectName, path string, services []string) ([]composeapi.ContainerProcSummary, error) {
-	_, backend, name, err := a.resolveActionProject(ctx, projectName, path)
+	backend, name, err := a.resolveProjectName(ctx, projectName, path)
 	if err != nil {
 		return nil, err
 	}
@@ -870,7 +1004,7 @@ func (a *serverApp) topProject(ctx context.Context, projectName, path string, se
 }
 
 func (a *serverApp) volumesProject(ctx context.Context, projectName, path string, services []string) ([]composeapi.VolumesSummary, error) {
-	_, backend, name, err := a.resolveActionProject(ctx, projectName, path)
+	backend, name, err := a.resolveProjectName(ctx, projectName, path)
 	if err != nil {
 		return nil, err
 	}
@@ -878,7 +1012,7 @@ func (a *serverApp) volumesProject(ctx context.Context, projectName, path string
 }
 
 func (a *serverApp) streamEvents(ctx context.Context, projectName, path string, services []string, since, until string, asJSON bool, w http.ResponseWriter) error {
-	_, backend, name, err := a.resolveActionProject(ctx, projectName, path)
+	backend, name, err := a.resolveProjectName(ctx, projectName, path)
 	if err != nil {
 		return err
 	}
@@ -896,53 +1030,83 @@ func (a *serverApp) streamEvents(ctx context.Context, projectName, path string, 
 	})
 }
 
-func (a *serverApp) stopWatch(projectName string) bool {
-	return a.watches.stop(projectName)
+// stopWatch returns the services that were watched, and whether there was a watch.
+func (a *serverApp) stopWatch(projectName string, services ...string) ([]string, bool) {
+	return a.watches.stop(projectName, services)
 }
 
-func (a *serverApp) streamWatch(ctx context.Context, projectName string, w http.ResponseWriter) error {
-	return a.watches.stream(ctx, projectName, w)
+func (a *serverApp) streamWatch(ctx context.Context, projectName string, services []string, w http.ResponseWriter) error {
+	return a.watches.stream(ctx, projectName, services, w)
 }
 
-func (a *serverApp) startWatch(projectName string, projects []*types.Project, requestedServices []string, build bool, removeOrphans bool) error {
-	return a.watches.start(projectName, func(ctx context.Context, consumer composeapi.LogConsumer) error {
-		unlock, err := a.mutations.lock(ctx, projectName)
+func (a *serverApp) startWatch(project *types.Project, requestedServices []string, build bool, removeOrphans bool) error {
+	target := a.watchTargetFor(project, requestedServices)
+	return a.watches.start(target, func(ctx context.Context, consumer composeapi.LogConsumer) error {
+		backend, err := a.backend(
+			composepkg.WithOutputStream(newLogConsumerWriter(consumer, "stdout")),
+			composepkg.WithErrorStream(newLogConsumerWriter(consumer, "stderr")),
+		)
 		if err != nil {
 			return err
 		}
-		defer unlock()
-		eg, ctx := errgroup.WithContext(ctx)
-		for _, project := range projects {
-			eg.Go(func() error {
-				services, ok := servicesForProject(project, requestedServices)
-				if !ok {
-					return nil
-				}
-				backend, err := a.backend(
-					composepkg.WithOutputStream(newLogConsumerWriter(consumer, "stdout")),
-					composepkg.WithErrorStream(newLogConsumerWriter(consumer, "stderr")),
-				)
-				if err != nil {
-					return err
-				}
-				consumer.Status(composeapi.WatchLogger, "compose-server-watch-debug command="+analogUpCommand(project, services, build, true, removeOrphans))
-				return backend.Up(ctx, project, watchModeUpOptions(project, a.newBuildOptionsForServices(project, services), consumer, services, build, removeOrphans))
-			})
+		consumer.Status(composeapi.WatchLogger, "compose-server-watch-debug command="+analogUpCommand(project, requestedServices, build, true, removeOrphans))
+		if len(requestedServices) > 0 {
+			return a.watchServices(ctx, backend, project, requestedServices, build, consumer)
 		}
-		return eg.Wait()
+		return a.watchWholeProject(ctx, backend, project, build, removeOrphans, consumer)
 	})
 }
 
-func (a *serverApp) loadProject(ctx context.Context, requestPath string) (*types.Project, composeapi.Compose, error) {
-	backend, err := a.backend()
+func (a *serverApp) watchWholeProject(
+	ctx context.Context,
+	backend composeapi.Compose,
+	project *types.Project,
+	build, removeOrphans bool,
+	consumer composeapi.LogConsumer,
+) error {
+	// Hold the exclusive project lock while establishing ownership and bringing
+	// the project up, then release it before entering passive watch mode.
+	unlock, err := a.mutations.lock(ctx, project.Name)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
-	project, err := a.loadProjectWithBackend(ctx, backend, requestPath)
+	err = a.ensureProjectOwnership(ctx, project)
+	if err == nil {
+		err = a.upWholeProject(ctx, backend, project, build, removeOrphans)
+	}
+	unlock()
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
-	return project, backend, nil
+	a.invalidateRouteCache()
+	buildOptions := a.newBuildOptionsForServices(project, nil)
+	return backend.Watch(ctx, project, composeapi.WatchOptions{Build: &buildOptions, LogTo: consumer})
+}
+
+// loadConfiguredProject is the single Compose loading pipeline used across all
+// endpoints: it loads the YAML with the checkout identity available for
+// interpolation, optionally selects specific services before env resolution,
+// resolves runtime env, and labels the services with the checkout's project ID.
+// Names are never rewritten: the Compose files own them.
+func (a *serverApp) loadConfiguredProject(ctx context.Context, backend composeapi.Compose, options composeapi.ProjectLoadOptions, selectedServices ...string) (*types.Project, error) {
+	options, identity := a.withIdentity(options)
+	project, err := loadComposeProject(ctx, backend, options)
+	if err != nil {
+		return nil, newProjectLoadError(err)
+	}
+	if len(selectedServices) > 0 {
+		project, err = project.WithSelectedServices(selectedServices, types.IgnoreDependencies)
+		if err != nil {
+			return nil, errdefs.InvalidParameter(err)
+		}
+		project = project.WithoutUnnecessaryResources()
+	}
+	project, err = runtimeProject(project)
+	if err != nil {
+		return nil, newProjectLoadError(err)
+	}
+	labelProjectIdentity(project, identity)
+	return project, nil
 }
 
 func (a *serverApp) loadProjectWithBackend(ctx context.Context, backend composeapi.Compose, requestPath string) (*types.Project, error) {
@@ -950,190 +1114,56 @@ func (a *serverApp) loadProjectWithBackend(ctx context.Context, backend composea
 	if err != nil {
 		return nil, err
 	}
-	project, err := loadComposeProject(ctx, backend, composeapi.ProjectLoadOptions{
+	return a.loadConfiguredProject(ctx, backend, composeapi.ProjectLoadOptions{
 		WorkingDir:        ref.workingDir,
 		ConfigPaths:       ref.configPaths,
 		Offline:           true,
 		ProjectOptionsFns: runtimeProjectLoadOptions(),
 	})
-	if err != nil {
-		return nil, newProjectLoadError(err)
+}
+
+// resolveLoadedProject is the single place a request is turned into a loaded
+// project. A path names the Compose files to load; a project name alone is
+// looked up among the discovered directories. When a named project's path no
+// longer exists, the project is looked up by name, so clients holding the path
+// of a moved directory keep working.
+func (a *serverApp) resolveLoadedProject(ctx context.Context, backend composeapi.Compose, projectName, requestPath string) (*types.Project, error) {
+	if requestPath == "" {
+		if projectName == "" {
+			return nil, errdefs.InvalidParameter(fmt.Errorf("project or path is required"))
+		}
+		return a.findProjectByName(ctx, backend, projectName)
 	}
-	project, err = runtimeProject(project)
+	project, err := a.loadProjectWithBackend(ctx, backend, requestPath)
 	if err != nil {
-		return nil, newProjectLoadError(err)
+		if projectName != "" && errors.Is(err, fs.ErrNotExist) {
+			if located, findErr := a.findProjectByName(ctx, backend, projectName); findErr == nil || !errdefs.IsNotFound(findErr) {
+				return located, findErr
+			}
+		}
+		return nil, err
+	}
+	if projectName != "" && project.Name != projectName {
+		return nil, errdefs.InvalidParameter(fmt.Errorf("project %q does not match requested project %q", project.Name, projectName))
 	}
 	return project, nil
 }
 
-func (a *serverApp) loadProjectVariantsWithBackend(ctx context.Context, backend composeapi.Compose, requestPath string) ([]*types.Project, error) {
-	parts := splitPathList(requestPath)
-	if len(parts) <= 1 || !a.pathListHasMultipleRoots(parts) {
-		project, err := a.loadProjectWithBackend(ctx, backend, requestPath)
-		if err != nil {
-			return nil, err
-		}
-		return []*types.Project{project}, nil
-	}
-
-	// Keep each directory's base and override files together when loading
-	// same-name projects from multiple directories.
-	pathsByRoot := map[string][]string{}
-	roots := make([]string, 0, len(parts))
-	for _, part := range parts {
-		ref, err := a.resolveProjectLoadRef(part)
-		if err != nil {
-			return nil, err
-		}
-		if _, exists := pathsByRoot[ref.workingDir]; !exists {
-			roots = append(roots, ref.workingDir)
-		}
-		pathsByRoot[ref.workingDir] = append(pathsByRoot[ref.workingDir], part)
-	}
-
-	projects := make([]*types.Project, 0, len(roots))
-	for _, root := range roots {
-		project, err := a.loadProjectWithBackend(ctx, backend, strings.Join(pathsByRoot[root], ","))
-		if err != nil {
-			return nil, err
-		}
-		projects = append(projects, project)
-	}
-	if _, err := commonProjectName(projects); err != nil {
-		return nil, err
-	}
-	return projects, nil
-}
-
-func (a *serverApp) resolveActionProject(ctx context.Context, projectName, requestPath string) (*types.Project, composeapi.Compose, string, error) {
-	if requestPath != "" {
-		project, backend, err := a.loadProject(ctx, requestPath)
-		if err != nil {
-			return nil, nil, "", err
-		}
-		if projectName != "" && project.Name != projectName {
-			return nil, nil, "", errdefs.InvalidParameter(fmt.Errorf("project %q does not match requested project %q", project.Name, projectName))
-		}
-		return project, backend, project.Name, nil
-	}
-	backend, err := a.backend()
-	if err != nil {
-		return nil, nil, "", err
-	}
-	if projectName == "" {
-		return nil, nil, "", errdefs.InvalidParameter(fmt.Errorf("project is required"))
-	}
-	return nil, backend, projectName, nil
-}
-
-func (a *serverApp) resolveActionProjects(ctx context.Context, projectName, requestPath string) ([]*types.Project, composeapi.Compose, string, error) {
-	backend, err := a.backend()
-	if err != nil {
-		return nil, nil, "", err
-	}
-	projects, name, err := a.resolveProjectVariantsWithBackend(ctx, backend, projectName, requestPath)
-	if err != nil {
-		// Existing containers can still be managed by project name when the
-		// project's files are gone or no longer load.
-		if requestPath == "" && projectName != "" && (errdefs.IsNotFound(err) || isProjectLoadError(err)) {
-			return []*types.Project{nil}, backend, projectName, nil
-		}
-		return nil, nil, "", err
-	}
-	return projects, backend, name, nil
-}
-
-func (a *serverApp) resolveUpProjects(ctx context.Context, projectName, requestPath string) ([]*types.Project, composeapi.Compose, string, error) {
-	backend, err := a.backend()
-	if err != nil {
-		return nil, nil, "", err
-	}
-	projects, name, err := a.resolveProjectVariantsWithBackend(ctx, backend, projectName, requestPath)
-	if err != nil {
-		return nil, nil, "", err
-	}
-	return projects, backend, name, nil
-}
-
-func (a *serverApp) resolveProjectVariantsWithBackend(ctx context.Context, backend composeapi.Compose, projectName, requestPath string) ([]*types.Project, string, error) {
-	if requestPath != "" {
-		projects, err := a.loadProjectVariantsWithBackend(ctx, backend, requestPath)
-		if err != nil {
-			return nil, "", err
-		}
-		name, err := commonProjectName(projects)
-		if err != nil {
-			return nil, "", err
-		}
-		if projectName != "" && name != projectName {
-			return nil, "", errdefs.InvalidParameter(fmt.Errorf("project %q does not match requested project %q", name, projectName))
-		}
-		return projects, name, nil
-	}
-
-	if projectName != "" {
-		projects, err := a.findProjectVariantsByName(ctx, backend, projectName)
-		if err != nil {
-			return nil, "", err
-		}
-		return projects, projectName, nil
-	}
-
-	return nil, "", errdefs.InvalidParameter(fmt.Errorf("project or path is required"))
-}
-
 func (a *serverApp) resolveProject(ctx context.Context, projectName, requestPath string) (*types.Project, composeapi.Compose, error) {
-	if requestPath != "" {
-		project, backend, err := a.loadProject(ctx, requestPath)
-		if err != nil {
-			return nil, nil, err
-		}
-		if project.Name != projectName {
-			return nil, nil, errdefs.InvalidParameter(fmt.Errorf("project %q does not match requested watch resource %q", project.Name, projectName))
-		}
-		return project, backend, nil
-	}
-
 	backend, err := a.backend()
 	if err != nil {
 		return nil, nil, err
 	}
-	project, err := a.findMergedProjectByName(ctx, backend, projectName)
-	if err != nil {
-		return nil, nil, err
-	}
-	project, err = runtimeProject(project)
+	project, err := a.resolveLoadedProject(ctx, backend, projectName, requestPath)
 	if err != nil {
 		return nil, nil, err
 	}
 	return project, backend, nil
 }
 
-func (a *serverApp) resolveUpWatchProjects(ctx context.Context, projectName, requestPath string, services []string) (string, []*types.Project, string, error) {
-	projects, _, name, err := a.resolveUpProjects(ctx, projectName, requestPath)
-	if err != nil {
-		return "", nil, "", err
-	}
-	projects, err = filterProjectVariantsByServices(projects, services)
-	if err != nil {
-		return "", nil, "", err
-	}
-	return name, projects, strings.Join(uniqueProjectConfigFiles(projects), ","), nil
-}
-
-func (a *serverApp) resolveWatchProjects(ctx context.Context, projectName, requestPath string, services []string) ([]*types.Project, string, error) {
-	projects, _, _, err := a.resolveUpProjects(ctx, projectName, requestPath)
-	if err != nil {
-		return nil, "", err
-	}
-	projects, err = filterProjectVariantsByServices(projects, services)
-	if err != nil {
-		return nil, "", err
-	}
-	return projects, strings.Join(uniqueProjectConfigFiles(projects), ","), nil
-}
-
-func (a *serverApp) findProjectVariantsByName(ctx context.Context, backend composeapi.Compose, projectName string) ([]*types.Project, error) {
+// findProjectByName finds the one discovered directory that declares a project
+// name. Several directories declaring it is a conflict the user has to resolve.
+func (a *serverApp) findProjectByName(ctx context.Context, backend composeapi.Compose, projectName string) (*types.Project, error) {
 	discovered, failures, err := a.discoverProjects(ctx, backend)
 	if err != nil {
 		return nil, err
@@ -1141,55 +1171,20 @@ func (a *serverApp) findProjectVariantsByName(ctx context.Context, backend compo
 	if err := projectLoadFailuresError(projectName, failures); err != nil {
 		return nil, err
 	}
-
-	projects := make([]*types.Project, 0)
-	seen := map[string]struct{}{}
-	for _, project := range discovered {
-		if project.Name != projectName {
-			continue
-		}
-		key := strings.Join(project.ComposeFiles, ",")
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		projects = append(projects, project)
-	}
-	if len(projects) == 0 {
+	copies := slices.DeleteFunc(discovered, func(project *types.Project) bool { return project.Name != projectName })
+	switch len(copies) {
+	case 0:
 		return nil, errdefs.NotFound(fmt.Errorf("project %q not found", projectName))
+	case 1:
+		return copies[0], nil
+	default:
+		return nil, errdefs.Conflict(errors.New(duplicateProjectReason(copies)))
 	}
-	return projects, nil
-}
-
-func (a *serverApp) findMergedProjectByName(ctx context.Context, backend composeapi.Compose, projectName string) (*types.Project, error) {
-	projects, failures, err := a.discoverMergedProjects(ctx, backend)
-	if err != nil {
-		return nil, err
-	}
-	if err := projectLoadFailuresError(projectName, failures); err != nil {
-		return nil, err
-	}
-	project, ok := projects[projectName]
-	if !ok {
-		return nil, errdefs.NotFound(fmt.Errorf("project %q not found", projectName))
-	}
-	return project, nil
-}
-
-func (a *serverApp) discoverMergedProjects(ctx context.Context, backend composeapi.Compose) (map[string]*types.Project, []projectLoadFailure, error) {
-	discovered, failures, err := a.discoverProjects(ctx, backend)
-	if err != nil {
-		return nil, nil, err
-	}
-	projects := map[string]*types.Project{}
-	for _, project := range discovered {
-		projects[project.Name] = mergeLoadedProjects(projects[project.Name], project)
-	}
-	return projects, failures, nil
 }
 
 // discoverProjects loads the default Compose project of every discovered
-// directory. Directories that fail to load are returned as failures.
+// directory beneath the serve root. Directories that fail to load are returned
+// as failures.
 func (a *serverApp) discoverProjects(ctx context.Context, backend composeapi.Compose) ([]*types.Project, []projectLoadFailure, error) {
 	dirs, err := findComposeDirectories(newDiscoveryOptions(a.config))
 	if err != nil {
@@ -1199,100 +1194,39 @@ func (a *serverApp) discoverProjects(ctx context.Context, backend composeapi.Com
 	var projects []*types.Project
 	var failures []projectLoadFailure
 	for _, dir := range dirs {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		options := composeapi.ProjectLoadOptions{
 			WorkingDir:        dir,
 			Offline:           true,
 			ProjectOptionsFns: runtimeProjectLoadOptions(),
 		}
-		project, err := loadComposeProject(ctx, backend, options)
+		project, err := a.loadConfiguredProject(ctx, backend, options)
 		if err != nil {
-			failures = append(failures, projectLoadFailure{dir: dir, name: failedProjectName(ctx, backend, options), err: err})
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, nil, ctxErr
+			}
+			identified, _ := a.withIdentity(options)
+			failures = append(failures, projectLoadFailure{dir: dir, name: failedProjectName(ctx, backend, identified), err: err})
 			continue
 		}
-		resolved, err := runtimeProject(project)
-		if err != nil {
-			failures = append(failures, projectLoadFailure{dir: dir, name: project.Name, err: err})
-			continue
-		}
-		projects = append(projects, resolved)
+		projects = append(projects, project)
 	}
 	return projects, failures, nil
 }
 
-func mergeLoadedProjects(existing, next *types.Project) *types.Project {
-	if existing == nil {
-		return next
-	}
-
-	for _, file := range next.ComposeFiles {
-		if !slices.Contains(existing.ComposeFiles, file) {
-			existing.ComposeFiles = append(existing.ComposeFiles, file)
-		}
-	}
-	for name, service := range next.Services {
-		existing.Services[name] = service
-	}
-	return existing
-}
-
-func commonProjectName(projects []*types.Project) (string, error) {
-	if len(projects) == 0 {
-		return "", errdefs.NotFound(fmt.Errorf("project not found"))
-	}
-	name := projects[0].Name
-	for _, project := range projects[1:] {
-		if project.Name != name {
-			return "", errdefs.InvalidParameter(fmt.Errorf("project %q does not match requested project %q", project.Name, name))
-		}
-	}
-	return name, nil
-}
-
-func uniqueProjectConfigFiles(projects []*types.Project) []string {
-	configFiles := make([]string, 0)
-	for _, project := range projects {
-		if project == nil {
-			continue
-		}
-		for _, file := range project.ComposeFiles {
-			if !slices.Contains(configFiles, file) {
-				configFiles = append(configFiles, file)
-			}
-		}
-	}
-	return configFiles
-}
-
-func servicesForProject(project *types.Project, requested []string) ([]string, bool) {
-	if project == nil {
-		return requested, true
-	}
-	if len(requested) == 0 {
-		return nil, true
-	}
-	services := make([]string, 0, len(requested))
+// definedServices splits requested services into those the project defines and
+// those it does not.
+func definedServices(project *types.Project, requested []string) (defined, undefined []string) {
 	for _, service := range requested {
 		if _, err := project.GetService(service); err == nil {
-			services = append(services, service)
+			defined = append(defined, service)
+		} else {
+			undefined = append(undefined, service)
 		}
 	}
-	return services, len(services) > 0
-}
-
-func filterProjectVariantsByServices(projects []*types.Project, requested []string) ([]*types.Project, error) {
-	if len(requested) == 0 {
-		return projects, nil
-	}
-	filtered := make([]*types.Project, 0, len(projects))
-	for _, project := range projects {
-		if _, ok := servicesForProject(project, requested); ok {
-			filtered = append(filtered, project)
-		}
-	}
-	if len(filtered) == 0 {
-		return nil, errdefs.InvalidParameter(fmt.Errorf("service not found: %s", strings.Join(requested, ",")))
-	}
-	return filtered, nil
+	return defined, undefined
 }
 
 func splitPathList(requestPath string) []string {
@@ -1305,22 +1239,6 @@ func splitPathList(requestPath string) []string {
 		}
 	}
 	return parts
-}
-
-func (a *serverApp) pathListHasMultipleRoots(parts []string) bool {
-	roots := map[string]struct{}{}
-	for _, part := range parts {
-		resolved, err := a.resolvePathValue(a.config.rootDir, part)
-		if err != nil {
-			continue
-		}
-		root := resolved
-		if info, err := os.Stat(resolved); err != nil || !info.IsDir() {
-			root = filepath.Dir(resolved)
-		}
-		roots[root] = struct{}{}
-	}
-	return len(roots) > 1
 }
 
 func (a *serverApp) resolveProjectLoadRef(requestPath string) (projectLoadRef, error) {
@@ -1465,33 +1383,6 @@ func watchRequestBuild(req watchRequest) bool {
 		return true
 	}
 	return *req.Build
-}
-
-func watchModeUpOptions(project *types.Project, build composeapi.BuildOptions, consumer composeapi.LogConsumer, services []string, buildEnabled bool, removeOrphans bool) composeapi.UpOptions {
-	selectedServices := serviceSelection(project, services)
-	var buildPtr *composeapi.BuildOptions
-	if buildEnabled {
-		prepareProjectForBuild(project)
-		buildCopy := build
-		buildPtr = &buildCopy
-	}
-	return composeapi.UpOptions{
-		Create: composeapi.CreateOptions{
-			Build:                buildPtr,
-			Services:             selectedServices,
-			RemoveOrphans:        removeOrphans,
-			Recreate:             composeapi.RecreateDiverged,
-			RecreateDependencies: composeapi.RecreateDiverged,
-			Inherit:              true,
-		},
-		Start: composeapi.StartOptions{
-			Project:  project,
-			Attach:   consumer,
-			AttachTo: selectedServices,
-			Watch:    true,
-			Services: selectedServices,
-		},
-	}
 }
 
 type logConsumerWriter struct {

@@ -21,6 +21,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/docker/docker/client"
@@ -34,6 +35,20 @@ func TestServeTargetForArgsUsesPortWhenSet(t *testing.T) {
 	assert.NilError(t, err)
 	assert.Equal(t, target.network, "tcp")
 	assert.Equal(t, target.address, "127.0.0.1:8080")
+}
+
+func TestServeSocketIsPrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix socket permissions")
+	}
+	t.Chdir(t.TempDir())
+	target := serveTarget{network: "unix", address: "serve.sock"}
+	_, cleanup, err := openServeListener(target)
+	assert.NilError(t, err)
+	defer cleanup()
+	info, err := os.Stat(target.address)
+	assert.NilError(t, err)
+	assert.Equal(t, info.Mode().Perm(), os.FileMode(0o600))
 }
 
 func TestServeTargetUsesExplicitSocketOutsideStacks(t *testing.T) {
@@ -69,7 +84,7 @@ func TestMergeStacksKeepsExistingAndAddsUncreated(t *testing.T) {
 	merged := mergeStacks(
 		[]composeapi.Stack{{Name: "running", Status: "running(1)", ConfigFiles: "/work/first/compose.yaml"}},
 		[]composeapi.Stack{
-			{Name: "running", Status: "uncreated", ConfigFiles: "/work/first/compose.yaml,/work/second/compose.yaml"},
+			{Name: "running", Status: "uncreated", ConfigFiles: "/work/first/compose.yaml,/work/first/compose.override.yaml"},
 			{Name: "fresh", Status: "uncreated"},
 		},
 	)
@@ -78,14 +93,14 @@ func TestMergeStacksKeepsExistingAndAddsUncreated(t *testing.T) {
 	assert.Equal(t, merged[0].Status, "uncreated")
 	assert.Equal(t, merged[1].Name, "running")
 	assert.Equal(t, merged[1].Status, "running(1)")
-	assert.Equal(t, merged[1].ConfigFiles, "/work/first/compose.yaml,/work/second/compose.yaml")
+	assert.Equal(t, merged[1].ConfigFiles, "/work/first/compose.yaml,/work/first/compose.override.yaml")
 }
 
-func TestMergeStacksKeepsLoadErrors(t *testing.T) {
+func TestMergeStacksKeepsLoadErrorsWithoutCombiningConfigFiles(t *testing.T) {
 	merged := mergeStacks(
 		[]composeapi.Stack{{Name: "running", Status: "running(1)", ConfigFiles: "/work/running/compose.yaml"}},
 		[]composeapi.Stack{
-			{Name: "running", Status: "error", ConfigFiles: "/work/running/compose.yaml", Reason: "first"},
+			{Name: "running", Status: "uncreated", ConfigFiles: "/work/running/compose.yaml,/work/running/compose.override.yaml"},
 			{Name: "broken", Status: "error", ConfigFiles: "/work/broken/compose.yaml", Reason: "invalid"},
 			{Name: "running", Status: "error", ConfigFiles: "/work/other/compose.yaml", Reason: "second"},
 		},
@@ -93,8 +108,20 @@ func TestMergeStacksKeepsLoadErrors(t *testing.T) {
 	assert.Equal(t, len(merged), 2)
 	assert.DeepEqual(t, merged[0], composeapi.Stack{Name: "broken", Status: "error", ConfigFiles: "/work/broken/compose.yaml", Reason: "invalid"})
 	assert.Equal(t, merged[1].Status, "running(1)")
-	assert.Equal(t, merged[1].ConfigFiles, "/work/running/compose.yaml,/work/other/compose.yaml")
-	assert.Equal(t, merged[1].Reason, "first\nsecond")
+	assert.Equal(t, merged[1].ConfigFiles, "/work/running/compose.yaml,/work/running/compose.override.yaml")
+	assert.Equal(t, merged[1].Reason, "second")
+
+	// A valid uncreated stack never absorbs config files from a broken duplicate checkout.
+	uncreated := mergeStacks(
+		nil,
+		[]composeapi.Stack{
+			{Name: "shop", Status: "uncreated", ConfigFiles: "/work/valid/compose.yaml"},
+			{Name: "shop", Status: "error", ConfigFiles: "/work/broken/compose.yaml", Reason: "syntax error"},
+		},
+	)
+	assert.Equal(t, len(uncreated), 1)
+	assert.Equal(t, uncreated[0].ConfigFiles, "/work/valid/compose.yaml")
+	assert.Equal(t, uncreated[0].Reason, "syntax error")
 }
 
 func TestWrapCORSAllowsConfiguredOrigin(t *testing.T) {
@@ -165,4 +192,8 @@ func TestResolveProjectLoadRefRejectsRelativeEscape(t *testing.T) {
 
 	_, err := app.resolveProjectLoadRef("../outside")
 	assert.ErrorContains(t, err, "path escapes serve root")
+}
+
+func TestNewCommandHasNoPrefixPathFlag(t *testing.T) {
+	assert.Assert(t, NewCommand(nil, nil).Flags().Lookup("prefix-path") == nil)
 }

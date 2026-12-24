@@ -53,7 +53,7 @@ group "default" {
 }
 
 group "validate" {
-  targets = ["lint", "vendor-validate", "license-validate", "mocks-validate"]
+  targets = ["lint", "vendor-validate", "license-validate", "mocks-validate", "webui-validate"]
 }
 
 target "lint" {
@@ -81,6 +81,11 @@ target "vendor-validate" {
 target "mocks-validate" {
   inherits = ["_common"]
   target = "mocks-validate"
+  output = ["type=cacheonly"]
+}
+
+target "webui-validate" {
+  target = "webui-validate"
   output = ["type=cacheonly"]
 }
 

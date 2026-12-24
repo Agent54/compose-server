@@ -25,7 +25,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/moby/moby/api/pkg/stdcopy"
 	containertypes "github.com/moby/moby/api/types/container"
 	mobyclient "github.com/moby/moby/client"
@@ -96,7 +95,10 @@ type execProcessState struct {
 	Error         string     `json:"error,omitempty"`
 }
 
+const maxFinishedExecs = 200
+
 type execRegistry struct {
+	finished  []string
 	mu        sync.Mutex
 	processes map[string]execProcessState
 }
@@ -123,6 +125,11 @@ func (r *execRegistry) finish(execID string, exitCode *int, err error) {
 		state.Error = err.Error()
 	}
 	r.processes[execID] = state
+	r.finished = append(r.finished, execID)
+	if len(r.finished) > maxFinishedExecs {
+		delete(r.processes, r.finished[0])
+		r.finished = r.finished[1:]
+	}
 }
 
 func (r *execRegistry) list(project string) []execProcessState {
@@ -150,15 +157,15 @@ func (a *serverApp) execInContainer(ctx context.Context, projectName string, req
 	if err != nil {
 		return containerExecResponse{}, err
 	}
-	unlock, err := a.lockProjectMutation(ctx, name)
+	ctr, err := a.resolveTargetContainer(ctx, runtime.client, name, req.Container, req.Service, req.Index)
+	if err != nil {
+		return containerExecResponse{}, err
+	}
+	unlock, err := a.lockContainerMutation(ctx, name, project, req.Path, ctr)
 	if err != nil {
 		return containerExecResponse{}, err
 	}
 	defer unlock()
-	ctr, err := a.resolveTargetContainer(ctx, runtime.client, name, project, req.Path, req.Container, req.Service, req.Index)
-	if err != nil {
-		return containerExecResponse{}, err
-	}
 	inspect, err := runtime.client.ContainerInspect(ctx, ctr.ID, mobyclient.ContainerInspectOptions{})
 	if err != nil {
 		return containerExecResponse{}, err
@@ -230,10 +237,15 @@ func (a *serverApp) killContainerProcess(ctx context.Context, projectName string
 	if err != nil {
 		return processKillResponse{}, err
 	}
-	ctr, err := a.resolveTargetContainer(ctx, runtime.client, name, project, req.Path, req.Container, req.Service, req.Index)
+	ctr, err := a.resolveTargetContainer(ctx, runtime.client, name, req.Container, req.Service, req.Index)
 	if err != nil {
 		return processKillResponse{}, err
 	}
+	unlock, err := a.lockContainerMutation(ctx, name, project, req.Path, ctr)
+	if err != nil {
+		return processKillResponse{}, err
+	}
+	defer unlock()
 	signal := strings.TrimSpace(req.Signal)
 	if signal == "" {
 		signal = "SIGTERM"
@@ -274,18 +286,12 @@ func (a *serverApp) resolveTargetContainer(
 	ctx context.Context,
 	apiClient mobyclient.APIClient,
 	projectName string,
-	project *types.Project,
-	requestPath, containerRef, service string,
+	containerRef, service string,
 	index int,
 ) (containertypes.Summary, error) {
 	containers, err := listProjectContainers(ctx, apiClient, projectName, true, nil)
 	if err != nil {
 		return containertypes.Summary{}, err
-	}
-	if requestPath != "" {
-		if project != nil {
-			containers = filterContainersByConfigFiles(containers, project.ComposeFiles)
-		}
 	}
 	if containerRef != "" {
 		for _, ctr := range containers {

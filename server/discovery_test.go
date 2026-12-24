@@ -117,13 +117,11 @@ func TestDiscoverProjectsReportsLoadFailures(t *testing.T) {
 	assert.ErrorContains(t, failures[1].err, "set it")
 	assert.Equal(t, failures[2].name, "zz_unparsable")
 
-	_, err = app.findProjectVariantsByName(t.Context(), backend, "broken-stack")
+	_, err = app.findProjectByName(t.Context(), backend, "broken-stack")
 	assert.Assert(t, isProjectLoadError(err))
 	assert.Assert(t, errdefs.IsInvalidParameter(err))
 	assert.ErrorContains(t, err, broken)
-	_, err = app.findMergedProjectByName(t.Context(), backend, "broken-stack")
-	assert.Assert(t, isProjectLoadError(err))
-	_, err = app.findMergedProjectByName(t.Context(), backend, "absent")
+	_, err = app.findProjectByName(t.Context(), backend, "absent")
 	assert.Assert(t, errdefs.IsNotFound(err))
 
 	_, err = app.loadProjectWithBackend(t.Context(), backend, filepath.Join(broken, "compose.yaml"))
@@ -269,28 +267,4 @@ func TestMergeProjectContainersAddsMissingDiscoveredServices(t *testing.T) {
 	assert.Equal(t, containers[1].Service, "vscode")
 	assert.Equal(t, string(containers[1].State), "uncreated")
 	assert.Equal(t, containers[1].Labels[composeapi.ConfigFilesLabel], "/work/darc-code/compose.yaml")
-}
-
-func TestMergeLoadedProjectsCombinesServicesAndComposeFiles(t *testing.T) {
-	first := &types.Project{
-		Name:         "darc",
-		ComposeFiles: []string{"/tmp/first/compose.yaml"},
-		Services: types.Services{
-			"vscode": {Name: "vscode"},
-		},
-	}
-	second := &types.Project{
-		Name:         "darc",
-		ComposeFiles: []string{"/tmp/second/compose.yaml"},
-		Services: types.Services{
-			"darc": {Name: "darc"},
-		},
-	}
-
-	merged := mergeLoadedProjects(first, second)
-
-	assert.Equal(t, merged.Name, "darc")
-	assert.DeepEqual(t, merged.ComposeFiles, []string{"/tmp/first/compose.yaml", "/tmp/second/compose.yaml"})
-	assert.Assert(t, merged.Services["vscode"].Name == "vscode")
-	assert.Assert(t, merged.Services["darc"].Name == "darc")
 }

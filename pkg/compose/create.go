@@ -115,7 +115,7 @@ func (s *composeService) create(ctx context.Context, project *types.Project, opt
 	observed.setResolvedNetworks(externalNetworks, project)
 	observed.setResolvedVolumes(externalVolumes)
 	if options.Additive {
-		for name := range project.Services {
+		for _, name := range options.Services {
 			if len(observed.Containers[name]) > 0 {
 				return errdefs.ErrConflict.WithMessage(fmt.Sprintf("service %q already has containers; additive create cannot converge existing replicas", name))
 			}

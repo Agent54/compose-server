@@ -88,13 +88,17 @@ func loadComposeProject(ctx context.Context, backend composeapi.Compose, options
 // project name is resolved independently of the model, so a lenient load usually
 // still finds it; otherwise it falls back to the directory name like Compose.
 func failedProjectName(ctx context.Context, backend composeapi.Compose, options composeapi.ProjectLoadOptions) string {
-	options = withLoadOptions(options, func(o *loader.Options) {
-		o.SkipValidation = true
-		o.SkipInterpolation = true
-		o.SkipConsistencyCheck = true
-	})
-	if project, err := backend.LoadProject(ctx, options); err == nil {
-		return project.Name
+	// Names may interpolate variables, so interpolation is only skipped when it
+	// is the reason the load failed.
+	for _, skipInterpolation := range []bool{false, true} {
+		lenient := withLoadOptions(options, func(o *loader.Options) {
+			o.SkipValidation = true
+			o.SkipInterpolation = skipInterpolation
+			o.SkipConsistencyCheck = true
+		})
+		if project, err := backend.LoadProject(ctx, lenient); err == nil && project.Name == loader.NormalizeProjectName(project.Name) {
+			return project.Name
+		}
 	}
 	return loader.NormalizeProjectName(filepath.Base(options.WorkingDir))
 }

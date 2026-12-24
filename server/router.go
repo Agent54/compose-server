@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"net"
 	"net/http"
 	"regexp"
 	"slices"
@@ -35,8 +37,7 @@ import (
 )
 
 type composeRouter struct {
-	app      *serverApp
-	checkout *repoCheckoutService
+	app *serverApp
 }
 
 type queryParamSpec struct {
@@ -90,8 +91,7 @@ var acceptedListFilters = map[string]bool{
 
 func newRouter(app *serverApp) router.Router {
 	return &composeRouter{
-		app:      app,
-		checkout: newRepoCheckoutService(app.config.rootDir),
+		app: app,
 	}
 }
 
@@ -116,29 +116,38 @@ func withDetachedCommands(handler httputils.APIFunc) httputils.APIFunc {
 }
 
 type errorResponse struct {
-	OK      bool   `json:"ok"`
-	Error   string `json:"error"`
-	Message string `json:"message"`
+	OK      bool          `json:"ok"`
+	Error   string        `json:"error"`
+	Message string        `json:"message"`
+	Moved   *movedProject `json:"moved,omitempty"`
 }
 
 func withJSONError(handler httputils.APIFunc) httputils.APIFunc {
 	return func(ctx context.Context, w http.ResponseWriter, req *http.Request, vars map[string]string) error {
 		if err := handler(ctx, w, req, vars); err != nil {
-			return writeJSON(w, statusCodeForError(err), errorResponse{
+			response := errorResponse{
 				OK:      false,
 				Error:   err.Error(),
 				Message: err.Error(),
-			})
+			}
+			var moved *movedProjectError
+			if errors.As(err, &moved) {
+				response.Moved = moved.moved
+			}
+			return writeJSON(w, statusCodeForError(err), response)
 		}
 		return nil
 	}
 }
 
 func statusCodeForError(err error) int {
+	var netErr *net.OpError
 	switch {
+	case client.IsErrConnectionFailed(err), errors.As(err, &netErr):
+		return http.StatusServiceUnavailable
 	case errdefs.IsInvalidParameter(err):
 		return http.StatusBadRequest
-	case errdefs.IsNotFound(err):
+	case errdefs.IsNotFound(err), errors.Is(err, fs.ErrNotExist):
 		return http.StatusNotFound
 	case errors.Is(err, composeapi.ErrNoResources):
 		return http.StatusNotFound
@@ -531,7 +540,10 @@ func (r *composeRouter) volumesProject(ctx context.Context, w http.ResponseWrite
 }
 
 func (r *composeRouter) getWatch(ctx context.Context, w http.ResponseWriter, req *http.Request, vars map[string]string) error {
-	return r.app.streamWatch(ctx, vars["project"], w)
+	if err := httputils.ParseForm(req); err != nil {
+		return err
+	}
+	return r.app.streamWatch(ctx, vars["project"], req.Form["service"], w)
 }
 
 func (r *composeRouter) postWatch(ctx context.Context, w http.ResponseWriter, req *http.Request, vars map[string]string) error {
@@ -547,13 +559,19 @@ func (r *composeRouter) postWatch(ctx context.Context, w http.ResponseWriter, re
 }
 
 func (r *composeRouter) deleteWatch(ctx context.Context, w http.ResponseWriter, req *http.Request, vars map[string]string) error {
-	if !r.app.stopWatch(vars["project"]) {
+	if err := httputils.ParseForm(req); err != nil {
+		return err
+	}
+	services, stopped := r.app.stopWatch(vars["project"], req.Form["service"]...)
+	if !stopped {
 		return errWatchNotFound(vars["project"])
 	}
+	_, watching := r.app.watches.snapshot()[vars["project"]]
 	return writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"project":  vars["project"],
-		"watching": false,
+		"services": services,
+		"watching": watching,
 	})
 }
 
@@ -589,31 +607,30 @@ func serveRoutes() []routeSpec {
 		},
 		{
 			method:  http.MethodGet,
+			path:    webUIPath,
+			summary: "Redirect to the embedded web UI",
+			handler: func(*composeRouter) httputils.APIFunc { return redirectToWebUI },
+		},
+		{
+			method:  http.MethodGet,
+			path:    webUIPath + "/{path:.*}",
+			summary: "Serve the embedded web UI; it uses this API on the same origin",
+			handler: func(*composeRouter) httputils.APIFunc { return webUIHandler(embeddedWebUIFiles()) },
+		},
+		{
+			method:  http.MethodGet,
 			path:    "/system",
 			summary: "Return Docker daemon host info from the socket this server uses",
 			handler: func(r *composeRouter) httputils.APIFunc { return r.systemInfo },
 		},
 		{
 			method:  http.MethodPost,
-			path:    "/repos/checkout",
-			summary: "Clone an HTTPS Git repository beneath the serve root",
-			bodyFields: []bodyFieldSpec{
-				{Name: "url", Type: "string", Description: "Credential-free HTTPS Git repository URL"},
-				{Name: "path", Type: "string", Description: "Optional parent path of up to three components beneath the serve root"},
-				{Name: "depth", Type: "integer", Description: "Optional Git history depth from 1 to 100; defaults to 100 (Git initially fetches one branch)"},
-				{Name: "branch", Type: "string", Description: "Optional branch; must match when reusing an existing checkout"},
-				{Name: "sparsePaths", Type: "array", Description: "Optional repository-relative folders; adds to an existing sparse checkout, or checks out the full repository when empty"},
-			},
-			handler: func(r *composeRouter) httputils.APIFunc { return r.checkoutRepository },
-		},
-		{
-			method:  http.MethodPost,
 			path:    "/up",
 			summary: "Start a Compose project; optional watch mode starts a per-project watch resource",
 			bodyFields: []bodyFieldSpec{
-				{Name: "project", Type: "string", Description: "Optional project name; when path is omitted, all discovered compose-file variants with this name are started independently"},
+				{Name: "project", Type: "string", Description: "Optional project name; when path is omitted, the one discovered directory declaring this name is started"},
 				{Name: "path", Type: "string", Description: "Project directory, compose file path, or comma-separated compose file list; relative paths are resolved from the serve root"},
-				{Name: "services", Type: "string[]", Description: "Optional service names"},
+				{Name: "services", Type: "string[]", Description: "Bring up only these services and start their dependencies; the whole project when omitted"},
 				{Name: "build", Type: "boolean", Description: "Build before starting"},
 				{Name: "watch", Type: "boolean", Description: "Start watch mode after up succeeds"},
 				{Name: "removeOrphans", Type: "boolean", Description: "Remove orphan containers"},
@@ -901,16 +918,19 @@ func serveRoutes() []routeSpec {
 		{
 			method:  http.MethodGet,
 			path:    "/watch/{project}",
-			summary: "Stream watch logs for a project as SSE",
+			summary: "Stream the logs of all watches of a project as SSE, or only those covering the given services",
+			queryParams: []queryParamSpec{
+				{Name: "service", Type: "string", Repeated: true, Description: "Optional service names"},
+			},
 			handler: func(r *composeRouter) httputils.APIFunc { return r.getWatch },
 		},
 		{
 			method:  http.MethodPost,
 			path:    "/watch/{project}",
-			summary: "Start or restart a watch resource for an already upped project",
+			summary: "Start or restart a watch for a project, or for single services which can be watched independently of each other",
 			bodyFields: []bodyFieldSpec{
 				{Name: "path", Type: "string", Description: "Optional project directory, compose file path, or comma-separated compose file list"},
-				{Name: "services", Type: "string[]", Description: "Optional service names"},
+				{Name: "services", Type: "string[]", Description: "Watch only these services; the whole project when omitted"},
 				{Name: "build", Type: "boolean", Description: "Build before restarting watch; defaults to true"},
 			},
 			handler: func(r *composeRouter) httputils.APIFunc { return r.postWatch },
@@ -918,7 +938,10 @@ func serveRoutes() []routeSpec {
 		{
 			method:  http.MethodDelete,
 			path:    "/watch/{project}",
-			summary: "Stop a project's watch resource without stopping the running containers",
+			summary: "Stop all watches of a project, or only those covering the given services",
+			queryParams: []queryParamSpec{
+				{Name: "service", Type: "string", Repeated: true, Description: "Optional service names"},
+			},
 			handler: func(r *composeRouter) httputils.APIFunc { return r.deleteWatch },
 		},
 	}

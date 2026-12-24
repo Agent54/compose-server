@@ -1568,6 +1568,126 @@ func TestReconcileContainers_RegularDependsOn_NoCascade(t *testing.T) {
 	assert.Assert(t, !strings.Contains(planStr, "service:dependent:1, CreateContainer"), "dependent must NOT recreate without namespace sharing:\n%s", planStr)
 }
 
+func TestReconcileDependencyRecreateNeverSkipsScaleDown(t *testing.T) {
+	worker := types.ServiceConfig{Name: "worker", Image: "worker:latest"}
+	web := types.ServiceConfig{
+		Name:      "web",
+		Image:     "web:latest",
+		DependsOn: types.DependsOnConfig{"worker": {Condition: types.ServiceConditionStarted}},
+	}
+	project := &types.Project{
+		Name:     "myproject",
+		Services: types.Services{"worker": worker, "web": web},
+	}
+	workerHash := mustServiceHash(t, worker)
+	observedWorker := func(num int) ObservedContainer {
+		numStr := strconv.Itoa(num)
+		return ObservedContainer{
+			Number:     num,
+			State:      container.StateRunning,
+			ConfigHash: workerHash,
+			Summary: container.Summary{
+				ID:    "worker-" + numStr,
+				State: container.StateRunning,
+				Labels: map[string]string{
+					api.ServiceLabel:         "worker",
+					api.ContainerNumberLabel: numStr,
+					api.ConfigHashLabel:      workerHash,
+				},
+			},
+		}
+	}
+	observed := &ObservedState{
+		ProjectName: "myproject",
+		Containers: map[string][]ObservedContainer{
+			"worker": {observedWorker(1), observedWorker(2), observedWorker(3)},
+		},
+		Networks: map[string][]ObservedNetwork{},
+		Volumes:  map[string][]ObservedVolume{},
+	}
+	opts := ReconcileOptions{
+		Services:             []string{"web"},
+		Recreate:             api.RecreateNever,
+		RecreateDependencies: api.RecreateNever,
+		Inherit:              true,
+	}
+
+	plan, err := reconcile(t.Context(), project, observed, opts, noPrompt)
+	assert.NilError(t, err)
+	assert.NilError(t, validateAdditiveCreate(plan, observed))
+
+	planStr := plan.String()
+	assert.Assert(t, strings.Contains(planStr, "service:web:1, CreateContainer"), "missing requested service must be created:\n%s", planStr)
+	assert.Assert(t, !strings.Contains(planStr, "StopContainer"), "excess dependency replicas must not be stopped:\n%s", planStr)
+	assert.Assert(t, !strings.Contains(planStr, "RemoveContainer"), "excess dependency replicas must not be removed:\n%s", planStr)
+}
+
+func TestReconcileDependencyRecreateNeverSkipsScaleUpOfExistingAndCreatesMissing(t *testing.T) {
+	scale := 2
+	worker := types.ServiceConfig{Name: "worker", Image: "worker:latest", Scale: &scale}
+	web := types.ServiceConfig{
+		Name:      "web",
+		Image:     "web:latest",
+		DependsOn: types.DependsOnConfig{"worker": {Condition: types.ServiceConditionStarted}},
+	}
+	project := &types.Project{
+		Name:     "myproject",
+		Services: types.Services{"worker": worker, "web": web},
+	}
+	workerHash := mustServiceHash(t, worker)
+	opts := ReconcileOptions{
+		Services:             []string{"web"},
+		Recreate:             api.RecreateNever,
+		RecreateDependencies: api.RecreateNever,
+		Inherit:              true,
+	}
+
+	// When worker already has 1 replica (less than scale 2), scoped RecreateNever
+	// preserves its replica count so concurrent shared-locked callers cannot race
+	// to create worker-2.
+	withExisting := &ObservedState{
+		ProjectName: "myproject",
+		Containers: map[string][]ObservedContainer{
+			"worker": {{
+				Number:     1,
+				State:      container.StateRunning,
+				ConfigHash: workerHash,
+				Summary: container.Summary{
+					ID:    "worker-1",
+					State: container.StateRunning,
+					Labels: map[string]string{
+						api.ServiceLabel:         "worker",
+						api.ContainerNumberLabel: "1",
+						api.ConfigHashLabel:      workerHash,
+					},
+				},
+			}},
+		},
+		Networks: map[string][]ObservedNetwork{},
+		Volumes:  map[string][]ObservedVolume{},
+	}
+	plan, err := reconcile(t.Context(), project, withExisting, opts, noPrompt)
+	assert.NilError(t, err)
+	assert.NilError(t, validateAdditiveCreate(plan, withExisting))
+	planStr := plan.String()
+	assert.Assert(t, strings.Contains(planStr, "service:web:1, CreateContainer"), "web must be created:\n%s", planStr)
+	assert.Assert(t, !strings.Contains(planStr, "service:worker:"), "existing dependency must not be scaled up:\n%s", planStr)
+
+	// When worker has 0 replicas, missing dependency replicas are created as normal.
+	withMissing := &ObservedState{
+		ProjectName: "myproject",
+		Containers:  map[string][]ObservedContainer{},
+		Networks:    map[string][]ObservedNetwork{},
+		Volumes:     map[string][]ObservedVolume{},
+	}
+	missingPlan, err := reconcile(t.Context(), project, withMissing, opts, noPrompt)
+	assert.NilError(t, err)
+	assert.NilError(t, validateAdditiveCreate(missingPlan, withMissing))
+	missingStr := missingPlan.String()
+	assert.Assert(t, strings.Contains(missingStr, "service:worker:1, CreateContainer"), "missing worker-1 must be created:\n%s", missingStr)
+	assert.Assert(t, strings.Contains(missingStr, "service:worker:2, CreateContainer"), "missing worker-2 must be created:\n%s", missingStr)
+}
+
 // --- Helpers ---
 
 func mustServiceHash(t *testing.T, svc types.ServiceConfig) string {

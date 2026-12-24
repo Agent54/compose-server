@@ -665,9 +665,16 @@ func (r *reconciler) reconcileService(service types.ServiceConfig) error {
 	containers := r.observed.Containers[service.Name]
 	actual := len(containers)
 
+	isDependency := len(r.options.Services) > 0 && !slices.Contains(r.options.Services, service.Name)
 	strategy := r.options.RecreateDependencies
-	if slices.Contains(r.options.Services, service.Name) || len(r.options.Services) == 0 {
+	if !isDependency {
 		strategy = r.options.Recreate
+	}
+	if isDependency && strategy == api.RecreateNever && actual > 0 {
+		// Scoped operations with RecreateDependencies: RecreateNever preserve
+		// existing dependency replicas as-is (neither scaling down nor up),
+		// while still creating missing dependencies (actual == 0).
+		expected = actual
 	}
 
 	// Precompute once per service: mustRecreate is called twice per container

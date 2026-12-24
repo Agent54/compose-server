@@ -52,7 +52,7 @@ func TestUpBuildSurvivesClientDisconnect(t *testing.T) {
 	project := &types.Project{Name: "demo", Services: types.Services{
 		"web": {Name: "web", Build: &types.BuildConfig{Context: root}},
 	}}
-	backend.EXPECT().LoadProject(gomock.Any(), gomock.Any()).Return(project, nil).Times(2)
+	backend.EXPECT().LoadProject(gomock.Any(), gomock.Any()).Return(project, nil).Times(1)
 	backend.EXPECT().Up(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ *types.Project, _ composeapi.UpOptions) error {
 		cancel()
 		return ctx.Err()
@@ -238,7 +238,7 @@ func TestUpBuildAsyncReturnsAcceptedAndFinishesInBackground(t *testing.T) {
 	}}
 	started := make(chan struct{})
 	release := make(chan struct{})
-	backend.EXPECT().LoadProject(gomock.Any(), gomock.Any()).Return(project, nil).Times(2)
+	backend.EXPECT().LoadProject(gomock.Any(), gomock.Any()).Return(project, nil).Times(1)
 	backend.EXPECT().Up(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, _ *types.Project, _ composeapi.UpOptions) error {
 		close(started)
 		<-release
@@ -293,7 +293,7 @@ func TestUpBuildAsyncFailureRecordsErrorInBuildStream(t *testing.T) {
 	project := &types.Project{Name: "demo", Services: types.Services{
 		"web": {Name: "web", Build: &types.BuildConfig{Context: root}},
 	}}
-	backend.EXPECT().LoadProject(gomock.Any(), gomock.Any()).Return(project, nil).Times(2)
+	backend.EXPECT().LoadProject(gomock.Any(), gomock.Any()).Return(project, nil).Times(1)
 	backend.EXPECT().Up(gomock.Any(), gomock.Any(), gomock.Any()).Return(errors.New("dockerfile failed"))
 
 	server := &engineserver.Server{}

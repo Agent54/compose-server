@@ -7,4 +7,7 @@ pkg/e2e/*.tar
 
 .gocache
 last-build.txt
+# Static web UI build copied in by `make webui` and embedded by compose serve
+/server/webui/*
+!/server/webui/.gitkeep
 server/air.dtach

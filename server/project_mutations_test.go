@@ -19,11 +19,13 @@ package serve
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/compose-spec/compose-go/v2/types"
+	mobyclient "github.com/moby/moby/client"
 	"go.uber.org/mock/gomock"
 	"gotest.tools/v3/assert"
 
@@ -91,8 +93,9 @@ func TestWatchCoordinatesUntilCanceledMutationFinishes(t *testing.T) {
 	entered, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	finish := func() { once.Do(func() { close(release) }) }
-	t.Cleanup(func() { app.stopWatch("demo"); finish() })
-	backend.EXPECT().Up(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ *types.Project, _ composeapi.UpOptions) error {
+	t.Cleanup(func() { finish(); app.stopWatch("demo") })
+	backend.EXPECT().Up(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+	backend.EXPECT().Watch(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ *types.Project, _ composeapi.WatchOptions) error {
 		close(entered)
 		<-ctx.Done()
 		close(canceled)
@@ -100,20 +103,31 @@ func TestWatchCoordinatesUntilCanceledMutationFinishes(t *testing.T) {
 		return ctx.Err()
 	})
 	project := &types.Project{Name: "demo", Services: types.Services{"web": {Name: "web"}}}
-	assert.NilError(t, app.startWatch("demo", []*types.Project{project}, nil, false, false))
+	assert.NilError(t, app.startWatch(project, nil, false, false))
 	awaitMutationSignal(t, entered)
 	_, err := app.startContainer(t.Context(), "demo", containerActionRequest{Path: "/demo", Service: "web"})
 	assert.Assert(t, errdefs.IsConflict(err))
 	unlock, err := app.lockProjectMutation(t.Context(), "other")
 	assert.NilError(t, err)
 	unlock()
-	assert.Equal(t, app.stopWatch("demo"), true)
+
+	// Stopping the watch waits until the canceled runner exits, and mutations
+	// on the project remain blocked with 409 Conflict until shutdown completes.
+	stopDone := make(chan bool, 1)
+	go func() {
+		_, stopped := app.stopWatch("demo")
+		stopDone <- stopped
+	}()
 	awaitMutationSignal(t, canceled)
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
-	defer cancel()
-	_, err = app.lockProjectMutation(ctx, "demo")
-	assert.Assert(t, errors.Is(err, context.DeadlineExceeded))
+	select {
+	case <-stopDone:
+		t.Fatal("stopWatch returned before canceled watch runner finished")
+	case <-time.After(20 * time.Millisecond):
+	}
+	_, err = app.lockProjectMutation(t.Context(), "demo")
+	assert.Assert(t, errdefs.IsConflict(err))
 	finish()
+	assert.Assert(t, <-stopDone)
 	unlock, err = app.lockProjectMutation(t.Context(), "demo")
 	assert.NilError(t, err)
 	unlock()
@@ -127,4 +141,46 @@ func awaitMutationSignal(t *testing.T, signal <-chan struct{}) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("project mutation did not reach the synchronization point")
 	}
+}
+
+func TestWholeProjectMutationSerializesWithSingleServiceUp(t *testing.T) {
+	f := newMovedFixture(t)
+	dir := filepath.Join(f.root, "demo")
+	writeComposeFile(t, dir, movedModel)
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	f.client.EXPECT().ContainerRemove(gomock.Any(), gomock.Any(), gomock.Any()).Return(mobyclient.ContainerRemoveResult{}, nil).AnyTimes()
+	f.backend.EXPECT().Up(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, *types.Project, composeapi.UpOptions) error {
+		close(entered)
+		<-release
+		return nil
+	})
+	upDone := make(chan error, 1)
+	go func() {
+		_, err := f.app.upProject(context.WithoutCancel(t.Context()), upRequest{Path: dir, Services: []string{"web"}})
+		upDone <- err
+	}()
+	awaitMutationSignal(t, entered)
+
+	// Whole-project rm (no services) must wait while single-service up web runs.
+	rmDone := make(chan error, 1)
+	go func() {
+		_, err := f.app.rmProject(context.WithoutCancel(t.Context()), "demo", rmRequest{Force: true})
+		rmDone <- err
+	}()
+	select {
+	case err := <-rmDone:
+		t.Fatalf("whole-project rm completed while single-service up was running: %v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Whole-project pause (no services) must also wait until up web finishes.
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	_, err := f.app.pauseProject(ctx, "demo", projectActionRequest{})
+	assert.Assert(t, errors.Is(err, context.DeadlineExceeded))
+
+	close(release)
+	assert.NilError(t, <-upDone)
+	assert.NilError(t, <-rmDone)
 }

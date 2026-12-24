@@ -16,6 +16,7 @@
 #   limitations under the License.
 
 ARG GO_VERSION=1.26.8
+ARG DENO_VERSION=2.7.12
 ARG XX_VERSION=1.9.0
 ARG GOLANGCI_LINT_VERSION=v2.13.2
 ARG ADDLICENSE_VERSION=v1.0.0
@@ -93,12 +94,34 @@ RUN --mount=type=bind,target=.,rw <<EOT
   fi
 EOT
 
+FROM --platform=${BUILDPLATFORM} denoland/deno:ubuntu-${DENO_VERSION} AS webui-base
+WORKDIR /app
+ENV DENO_NO_UPDATE_CHECK=1
+COPY web-ui/package.json web-ui/deno.json web-ui/deno.lock ./
+RUN --mount=type=cache,target=/deno-dir \
+    deno install --frozen --allow-scripts=npm:esbuild
+COPY web-ui/svelte.config.js web-ui/vite.config.ts web-ui/tsconfig.json ./
+COPY web-ui/src ./src
+COPY web-ui/static ./static
+
+FROM webui-base AS webui-validate
+COPY web-ui/tests ./tests
+RUN --mount=type=cache,target=/deno-dir \
+    deno task check && deno task test
+
+FROM webui-base AS webui-build
+RUN --mount=type=cache,target=/deno-dir \
+    deno task build && \
+    mkdir -p /out && \
+    cp -R build/. /out/
+
 FROM build-base AS build
 ARG BUILD_TAGS
 ARG BUILD_FLAGS
 ARG TARGETPLATFORM
 ARG MACOSX_VERSION_MIN=11.0
 RUN --mount=type=bind,target=. \
+    --mount=type=bind,from=webui-build,source=/out,target=server/webui \
     --mount=type=cache,target=/root/.cache \
     --mount=type=cache,target=/go/pkg/mod \
     --mount=type=bind,from=osxcross,src=/osxsdk,target=/xx-sdk \
@@ -106,6 +129,19 @@ RUN --mount=type=bind,target=. \
     if [ "$(xx-info os)" == "darwin" ]; then export CGO_ENABLED=1; export BUILD_TAGS=fsnotify,$BUILD_TAGS; fi && \
     make build GO_BUILDTAGS="$BUILD_TAGS" DESTDIR=/out && \
     xx-verify --static /out/docker-compose
+
+FROM build-base AS build-relay
+ARG BUILD_FLAGS
+ARG TARGETPLATFORM
+RUN --mount=type=bind,target=. \
+    --mount=type=cache,target=/root/.cache \
+    --mount=type=cache,target=/go/pkg/mod \
+    mkdir -p /out && \
+    if [ "$(xx-info os)" = "linux" ]; then \
+      xx-go --wrap && \
+      make build-relay DESTDIR=/out && \
+      xx-verify --static /out/compose-relay; \
+    fi
 
 FROM build-base AS lint
 ARG BUILD_TAGS
@@ -207,11 +243,15 @@ ARG TARGETOS
 ARG TARGETARCH
 ARG TARGETVARIANT
 RUN --mount=from=binary \
+    --mount=from=build-relay,source=/out,target=/relay \
     mkdir -p /out && \
     # TODO: should just use standard arch
     TARGETARCH=$([ "$TARGETARCH" = "amd64" ] && echo "x86_64" || echo "$TARGETARCH"); \
     TARGETARCH=$([ "$TARGETARCH" = "arm64" ] && echo "aarch64" || echo "$TARGETARCH"); \
-    cp docker-compose* "/out/docker-compose-${TARGETOS}-${TARGETARCH}${TARGETVARIANT}$(ls docker-compose* | sed -e 's/^docker-compose//')"
+    cp docker-compose* "/out/docker-compose-${TARGETOS}-${TARGETARCH}${TARGETVARIANT}$(ls docker-compose* | sed -e 's/^docker-compose//')" && \
+    if [ -f /relay/compose-relay ]; then \
+      cp /relay/compose-relay "/out/compose-relay-${TARGETOS}-${TARGETARCH}${TARGETVARIANT}"; \
+    fi
 
 FROM scratch AS release
 COPY --from=releaser /out/ /

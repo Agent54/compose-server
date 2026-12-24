@@ -99,42 +99,51 @@ func projectLoadFailuresError(projectName string, failures []projectLoadFailure)
 }
 
 func findComposeDirectories(options discoveryOptions) ([]string, error) {
-	root := options.rootDir
-	if root == "" {
-		root = "."
-	}
-	maxDepth := options.maxDepth
-	if maxDepth < 0 {
-		maxDepth = 0
-	}
+	maxDepth := max(options.maxDepth, 0)
 	excluded := slices.Clone(options.excludedDir)
 	if len(excluded) == 0 {
 		excluded = slices.Clone(defaultExcludedDirs)
 	}
 
+	root := options.rootDir
+	if root == "" {
+		root = "."
+	}
 	found := map[string]struct{}{}
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	if err := walkComposeRoot(root, maxDepth, excluded, found); err != nil {
+		return nil, err
+	}
+
+	dirs := make([]string, 0, len(found))
+	for dir := range found {
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+	return dirs, nil
+}
+
+func walkComposeRoot(walkRoot string, maxDepth int, excluded []string, found map[string]struct{}) error {
+	return filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			// Folders can be moved away while they are being crawled.
+			if path != walkRoot && errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
 			return err
 		}
 		if !d.IsDir() {
 			return nil
 		}
-
-		rel, relErr := filepath.Rel(root, path)
+		rel, relErr := filepath.Rel(walkRoot, path)
 		if relErr != nil {
 			return relErr
 		}
 		depth := 0
 		if rel != "." {
+			if slices.Contains(excluded, d.Name()) {
+				return filepath.SkipDir
+			}
 			depth = strings.Count(filepath.ToSlash(rel), "/") + 1
-		}
-
-		if rel != "." && slices.Contains(excluded, d.Name()) {
-			return filepath.SkipDir
-		}
-		if rel != "." && strings.HasPrefix(d.Name(), checkoutStagePrefix) {
-			return filepath.SkipDir
 		}
 		if depth > maxDepth {
 			return filepath.SkipDir
@@ -149,16 +158,6 @@ func findComposeDirectories(options discoveryOptions) ([]string, error) {
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-
-	dirs := make([]string, 0, len(found))
-	for dir := range found {
-		dirs = append(dirs, dir)
-	}
-	sort.Strings(dirs)
-	return dirs, nil
 }
 
 func hasDefaultComposeFile(dir string) bool {

@@ -66,6 +66,19 @@ all: build
 build:
 	GO111MODULE=on go build $(BUILD_FLAGS) -trimpath -tags "$(GO_BUILDTAGS)" -ldflags "$(GO_LDFLAGS)" -o "$(or $(DESTDIR),./bin/build)/docker-compose$(BINARY_EXT)" ./cmd
 
+.PHONY: build-relay ## Build the guest CONNECT relay
+build-relay:
+	GO111MODULE=on go build $(BUILD_FLAGS) -trimpath -ldflags "$(GO_LDFLAGS)" -o "$(or $(DESTDIR),./bin/build)/compose-relay$(BINARY_EXT)" ./cmd/compose-relay
+
+.PHONY: webui
+webui: ## Build the web UI and copy it into server/webui, where the next build embeds it for `compose serve` at /webui/
+	cd web-ui && deno install --frozen --allow-scripts=npm:esbuild && deno task build
+	find server/webui -mindepth 1 ! -name .gitkeep -delete
+	cp -R web-ui/build/. server/webui/
+
+.PHONY: build-with-webui
+build-with-webui: webui build ## Build the compose cli-plugin with the web UI embedded
+
 .PHONY: binary
 binary:
 	BUILD_TAGS="$(GO_BUILDTAGS)" $(BUILDX_CMD) bake binary
@@ -167,7 +180,11 @@ validate-go-mod: ## Validate go.mod and go.sum are up-to-date
 validate-mocks: ## Validate pkg/mocks is up-to-date with the mocked interfaces
 	$(BUILDX_CMD) bake mocks-validate
 
-validate: validate-go-mod validate-headers validate-docs validate-mocks  ## Validate sources
+.PHONY: validate-webui
+validate-webui: ## Check Svelte and TypeScript and run web UI tests
+	$(BUILDX_CMD) bake webui-validate
+
+validate: validate-go-mod validate-headers validate-docs validate-mocks validate-webui  ## Validate sources
 
 pre-commit: validate check-dependencies lint build test e2e-compose
 

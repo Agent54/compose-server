@@ -85,6 +85,7 @@ jobs:
           - validate-headers
           - validate-docs
           - validate-mocks
+          - validate-webui
     steps:
       -
         name: Checkout
@@ -144,6 +145,30 @@ jobs:
           mkdir -p "./bin/release"
           mv /tmp/compose-output/**/* "./bin/release/"
       -
+        name: Package mise release archives
+        run: |
+          set -euo pipefail
+          release_dir="$(pwd)/bin/release"
+          for bin in "${release_dir}"/docker-compose-*; do
+            base="$(basename "$bin")"
+            case "$base" in
+              *.provenance.json|*.sbom.json|*.sigstore.json|*.sha256) continue ;;
+            esac
+            platform="${base#docker-compose-}"
+            stage="$(mktemp -d)"
+            mkdir -p "${stage}/bin"
+            if [[ "$platform" == *.exe ]]; then
+              platform="${platform%.exe}"
+              cp "$bin" "${stage}/bin/compose.exe"
+              (cd "$stage" && zip -q -r "${release_dir}/compose-server-${platform}.zip" bin)
+            else
+              cp "$bin" "${stage}/bin/compose"
+              chmod +x "${stage}/bin/compose"
+              tar -C "$stage" -czf "${release_dir}/compose-server-${platform}.tar.gz" bin
+            fi
+            rm -rf "$stage"
+          done
+      -
         name: Create checksum file
         working-directory: ./bin/release
         run: |
@@ -151,7 +176,7 @@ jobs:
           shasum -a 256 -U -c $RUNNER_TEMP/checksums.txt
           mv $RUNNER_TEMP/checksums.txt .
           cat checksums.txt | while read sum file; do
-            if [[ "${file#\*}" == docker-compose-* && "${file#\*}" != *.provenance.json && "${file#\*}" != *.sbom.json && "${file#\*}" != *.sigstore.json ]]; then
+            if [[ ("${file#\*}" == docker-compose-* || "${file#\*}" == compose-server-* || "${file#\*}" == compose-relay-*) && "${file#\*}" != *.provenance.json && "${file#\*}" != *.sbom.json && "${file#\*}" != *.sigstore.json ]]; then
               echo "$sum $file" > ${file#\*}.sha256
             fi
           done
@@ -457,7 +482,7 @@ jobs:
           files: ./bin/release/*
           generate_release_notes: true
           draft: false
-          prerelease: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           # never replace assets already uploaded to an existing release
           # (softprops updates an existing release for the tag instead of failing)
           overwrite_files: false
@@ -472,3 +497,18 @@ jobs:
             repos/Agent54/xe-computer-launcher/actions/workflows/component-updates.yml/dispatches \
             --raw-field ref=int \
             --raw-field 'inputs[component]=all'
+      - name: Trigger Homebrew tap update
+        if: github.repository == 'Agent54/compose-server'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN not set — skipping instant tap dispatch (the tap polls on a schedule)."
+            exit 0
+          fi
+          jq -n \
+            --arg event_type compose-server-release \
+            --arg tag "$RELEASE_TAG" \
+            '{event_type: $event_type, client_payload: {tag: $tag}}' \
+            | gh api --method POST repos/Agent54/homebrew-tap/dispatches --input -

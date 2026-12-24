@@ -113,6 +113,20 @@ func serviceContainer(service string, num int, state container.ContainerState) c
 	}
 }
 
+func TestPauseAndResumeMixedReplicas(t *testing.T) {
+	svc, engine, _ := newStartTestService(t)
+	running := serviceContainer("web", 1, container.StateRunning)
+	paused := serviceContainer("web", 2, container.StatePaused)
+	engine.EXPECT().ContainerList(gomock.Any(), gomock.Any()).Return(
+		client.ContainerListResult{Items: []container.Summary{running, paused}}, nil,
+	).Times(2)
+	engine.EXPECT().ContainerPause(gomock.Any(), running.ID, gomock.Any()).Return(client.ContainerPauseResult{}, nil)
+	engine.EXPECT().ContainerUnpause(gomock.Any(), paused.ID, gomock.Any()).Return(client.ContainerUnpauseResult{}, nil)
+
+	assert.NilError(t, svc.Pause(t.Context(), "prj", api.PauseOptions{}))
+	assert.NilError(t, svc.UnPause(t.Context(), "prj", api.PauseOptions{}))
+}
+
 func TestStartService_AlreadyRunningIsSilent(t *testing.T) {
 	svc, _, rec := newStartTestService(t)
 

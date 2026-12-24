@@ -55,13 +55,8 @@ func (r *logRegistry) subscribe(project string) (<-chan sseMessage, func()) {
 
 func (r *logRegistry) broadcast(project string, msg sseMessage) {
 	r.mu.Lock()
-	subscribers := make([]chan sseMessage, 0, len(r.subscribers[project]))
+	defer r.mu.Unlock()
 	for _, ch := range r.subscribers[project] {
-		subscribers = append(subscribers, ch)
-	}
-	r.mu.Unlock()
-
-	for _, ch := range subscribers {
 		select {
 		case ch <- msg:
 		default:

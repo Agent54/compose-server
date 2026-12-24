@@ -238,20 +238,29 @@ func emptyExecAttach(t *testing.T) mobyclient.ExecAttachResult {
 	return mobyclient.ExecAttachResult{HijackedResponse: mobyclient.NewHijackedResponse(reader, "")}
 }
 
-func TestServiceContainerRejectsConfigOwnershipConflict(t *testing.T) {
-	for _, ownership := range []string{"different-file", "extra-override"} {
+// Ownership follows the directory, exactly as for up: another directory that
+// still exists is a conflict, a changed file list in the same directory is not.
+func TestServiceContainerOwnershipFollowsTheDirectory(t *testing.T) {
+	for _, ownership := range []string{"different-directory", "extra-override"} {
 		t.Run(ownership, func(t *testing.T) {
 			app, client, directory := realContainerApp(t, "name: demo\nservices:\n  web:\n    image: test-image\n    network_mode: none\n")
 			first := serviceSummary(directory, "web", "1")
 			second := serviceSummary(directory, "web", "2")
-			if ownership == "different-file" {
-				second.Labels[composeapi.ConfigFilesLabel] = "/another/compose.yaml"
-			} else {
-				second.Labels[composeapi.ConfigFilesLabel] += "," + filepath.Join(directory, "override.yaml")
+			if ownership == "different-directory" {
+				other := t.TempDir()
+				writeComposeFile(t, other, "services: {}\n")
+				second.Labels[composeapi.ConfigFilesLabel] = filepath.Join(other, "compose.yaml")
+				client.EXPECT().ContainerList(gomock.Any(), gomock.Any()).Return(mobyclient.ContainerListResult{Items: []containertypes.Summary{first, second}}, nil)
+				_, err := app.startContainer(t.Context(), "demo", containerActionRequest{Path: directory, Service: "web"})
+				assert.Assert(t, errdefs.IsConflict(err), "%v", err)
+				return
 			}
+			second.Labels[composeapi.ConfigFilesLabel] += "," + filepath.Join(directory, "override.yaml")
 			client.EXPECT().ContainerList(gomock.Any(), gomock.Any()).Return(mobyclient.ContainerListResult{Items: []containertypes.Summary{first, second}}, nil)
+			client.EXPECT().ContainerList(gomock.Any(), gomock.Any()).Return(mobyclient.ContainerListResult{Items: []containertypes.Summary{first}}, nil)
+			client.EXPECT().ContainerStart(gomock.Any(), first.ID, gomock.Any()).Return(mobyclient.ContainerStartResult{}, nil)
 			_, err := app.startContainer(t.Context(), "demo", containerActionRequest{Path: directory, Service: "web"})
-			assert.Assert(t, errdefs.IsConflict(err))
+			assert.NilError(t, err)
 		})
 	}
 }
@@ -271,7 +280,7 @@ func TestServiceContainerIgnoresOneOffsAndRetainedHooks(t *testing.T) {
 func TestServiceContainerAdditiveCreateRejectsConcurrentReplicas(t *testing.T) {
 	app, client, directory := realContainerApp(t, "name: demo\nservices:\n  web:\n    image: test-image\n    network_mode: none\n    scale: 3\n")
 	gomock.InOrder(
-		client.EXPECT().ContainerList(gomock.Any(), gomock.Any()).Return(mobyclient.ContainerListResult{}, nil),
+		client.EXPECT().ContainerList(gomock.Any(), gomock.Any()).Return(mobyclient.ContainerListResult{}, nil).Times(2),
 		client.EXPECT().ContainerList(gomock.Any(), gomock.Any()).Return(mobyclient.ContainerListResult{Items: []containertypes.Summary{
 			serviceSummary(directory, "web", "1"), serviceSummary(directory, "web", "2"),
 		}}, nil),
@@ -293,7 +302,7 @@ services:
 volumes:
   data: {}
 `)
-			initial := client.EXPECT().ContainerList(gomock.Any(), gomock.Any()).Return(mobyclient.ContainerListResult{}, nil).Times(2)
+			initial := client.EXPECT().ContainerList(gomock.Any(), gomock.Any()).Return(mobyclient.ContainerListResult{}, nil).Times(3)
 			networkHash, volumeHash := "", ""
 			switch resource {
 			case "network":
@@ -333,4 +342,57 @@ volumes:
 			}
 		})
 	}
+}
+
+func TestAdditiveUpCreatesUncreatedServiceWithExistingDependencyReplicas(t *testing.T) {
+	app, client, directory := realContainerApp(t, `name: demo
+services:
+  web:
+    image: test-image
+    network_mode: none
+    depends_on: [db]
+  db:
+    image: test-image
+    network_mode: none
+`)
+	db1 := serviceSummary(directory, "db", "1")
+	db1.State = containertypes.StateRunning
+	db2 := serviceSummary(directory, "db", "2")
+	db2.State = containertypes.StateRunning
+	web1 := serviceSummary(directory, "web", "1")
+
+	// Before web is created, ContainerList sees the two existing running db replicas.
+	beforeCreate := client.EXPECT().ContainerList(gomock.Any(), gomock.Any()).Return(
+		mobyclient.ContainerListResult{Items: []containertypes.Summary{db1, db2}}, nil,
+	).Times(3)
+	client.EXPECT().NetworkList(gomock.Any(), gomock.Any()).Return(mobyclient.NetworkListResult{}, nil)
+	client.EXPECT().VolumeList(gomock.Any(), gomock.Any()).Return(mobyclient.VolumeListResult{}, nil)
+	client.EXPECT().ContainerCreate(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, options mobyclient.ContainerCreateOptions) (mobyclient.ContainerCreateResult, error) {
+			assert.Equal(t, options.Name, "demo-web-1")
+			return mobyclient.ContainerCreateResult{ID: web1.ID}, nil
+		},
+	)
+	client.EXPECT().ContainerInspect(gomock.Any(), web1.ID, gomock.Any()).Return(mobyclient.ContainerInspectResult{
+		Container: containertypes.InspectResponse{
+			ID:              web1.ID,
+			Name:            web1.Names[0],
+			Config:          &containertypes.Config{Labels: web1.Labels},
+			NetworkSettings: &containertypes.NetworkSettings{},
+		},
+	}, nil)
+	// Start phase sees both running db replicas plus the newly created web container,
+	// and only starts web (existing running db replicas are untouched and not scaled down).
+	client.EXPECT().ContainerList(gomock.Any(), gomock.Any()).Return(
+		mobyclient.ContainerListResult{Items: []containertypes.Summary{db1, db2, web1}}, nil,
+	).After(beforeCreate)
+	client.EXPECT().ContainerStart(gomock.Any(), web1.ID, gomock.Any()).Return(mobyclient.ContainerStartResult{}, nil)
+
+	_, err := app.upProject(t.Context(), upRequest{
+		Project:  "demo",
+		Path:     filepath.Join(directory, "compose.yaml"),
+		Services: []string{"web"},
+		additive: true,
+	})
+	assert.NilError(t, err)
 }

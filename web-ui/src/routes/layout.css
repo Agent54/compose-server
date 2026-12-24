@@ -1,0 +1,58 @@
+@import 'tailwindcss';
+@plugin '@tailwindcss/forms';
+@plugin '@tailwindcss/typography';
+
+:root {
+	color-scheme: dark;
+	font-family:
+		'SF Pro Text', 'Segoe UI', Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
+		sans-serif;
+	--app-bg: #000;
+	--app-surface: #030303;
+	--app-surface-raised: #070707;
+	--app-surface-hover: #101010;
+	--app-surface-active: #151515;
+	--app-border: rgba(210, 220, 230, 0.085);
+	--app-border-strong: rgba(220, 230, 240, 0.16);
+	--app-control: rgba(126, 140, 154, 0.07);
+	--app-control-hover: rgba(146, 160, 174, 0.12);
+	--app-text: #dfe5eb;
+	--app-text-muted: #8e98a3;
+	--app-text-subtle: #626d78;
+	background: var(--app-bg);
+	color: var(--app-text);
+	font-feature-settings: 'ss01' 1, 'cv05' 1, 'tnum' 1;
+}
+
+html,
+body {
+	height: 100%;
+	margin: 0;
+	background: var(--app-bg);
+	overflow: hidden;
+}
+
+body {
+	line-height: 1.4;
+}
+
+button,
+input,
+textarea,
+select {
+	font: inherit;
+}
+
+:focus,
+:focus-visible {
+	outline: none !important;
+	box-shadow: none !important;
+}
+
+* {
+	box-sizing: border-box;
+}
+
+#svelte {
+	height: 100%;
+}

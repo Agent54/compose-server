@@ -19,6 +19,7 @@ package serve
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	containertypes "github.com/moby/moby/api/types/container"
@@ -34,7 +35,7 @@ func (a *serverApp) removeProjectContainers(ctx context.Context, projectName str
 	if projectName == "" {
 		return actionResponse{}, errdefs.InvalidParameter(fmt.Errorf("project is required"))
 	}
-	if _, err := a.resolveContainerPaths(req.Path); err != nil {
+	if err := a.validateRequestPaths(req.Path); err != nil {
 		return actionResponse{}, err
 	}
 	runtime, err := a.dockerRuntime()
@@ -42,24 +43,36 @@ func (a *serverApp) removeProjectContainers(ctx context.Context, projectName str
 		return actionResponse{}, err
 	}
 	name := strings.ToLower(projectName)
-	// A watch owns the mutation token and could recreate the removed service.
-	a.stopWatch(name)
-	unlock, err := a.lockProjectMutation(ctx, name)
+	services := req.Services
+	if a.watches.covers(name, services) {
+		if req.Path != "" || !req.Stop {
+			all, err := a.listOwnedProjectContainers(ctx, runtime.client, name, req.Path)
+			if err != nil {
+				return actionResponse{}, err
+			}
+			if !req.Stop {
+				selected := filterServiceContainers(all, services)
+				moved := a.movedContainers(selected)
+				services = containerServices(removableContainers(selected, false))
+				if len(services) == 0 {
+					return actionResponse{OK: true, Project: name, Moved: moved}, nil
+				}
+			}
+		}
+		a.watches.stop(name, services)
+	}
+	unlock, err := a.lockProjectMutation(ctx, name, serviceKeys(name, services...)...)
 	if err != nil {
 		return actionResponse{}, err
 	}
 	defer unlock()
-	containers, err := a.listResourceContainers(ctx, runtime.client, name, req.Path, true, req.Services)
+	allContainers, err := a.listOwnedProjectContainers(ctx, runtime.client, name, req.Path)
 	if err != nil {
 		return actionResponse{}, err
 	}
-	for _, ctr := range containers {
-		if strings.EqualFold(ctr.Labels[composeapi.OneoffLabel], "true") {
-			continue
-		}
-		if !req.Stop && (ctr.State == containertypes.StateRunning || ctr.State == containertypes.StateRestarting || ctr.State == containertypes.StatePaused) {
-			continue
-		}
+	containers := filterServiceContainers(allContainers, services)
+	moved := a.movedContainers(containers)
+	for _, ctr := range removableContainers(containers, req.Stop) {
 		if req.Stop {
 			if _, err := runtime.client.ContainerStop(ctx, ctr.ID, mobyclient.ContainerStopOptions{}); err != nil && !errdefs.IsNotFound(err) {
 				return actionResponse{}, err
@@ -69,5 +82,37 @@ func (a *serverApp) removeProjectContainers(ctx context.Context, projectName str
 			return actionResponse{}, err
 		}
 	}
-	return actionResponse{OK: true, Project: name}, nil
+	a.invalidateRouteCache()
+	return actionResponse{OK: true, Project: name, Moved: moved}, nil
+}
+
+func removableContainers(containers []containertypes.Summary, stop bool) []containertypes.Summary {
+	return slices.DeleteFunc(containers, func(ctr containertypes.Summary) bool {
+		return strings.EqualFold(ctr.Labels[composeapi.OneoffLabel], "true") ||
+			!stop && (ctr.State == containertypes.StateRunning || ctr.State == containertypes.StateRestarting || ctr.State == containertypes.StatePaused)
+	})
+}
+
+func (a *serverApp) listOwnedProjectContainers(ctx context.Context, client mobyclient.APIClient, name, requestPath string) ([]containertypes.Summary, error) {
+	containers, err := a.listResourceContainers(ctx, client, name, requestPath, true, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.checkPathOwnership(name, requestPath, containers); err != nil {
+		return nil, err
+	}
+	return containers, nil
+}
+
+func filterServiceContainers(containers []containertypes.Summary, services []string) []containertypes.Summary {
+	if len(services) == 0 {
+		return containers
+	}
+	filtered := make([]containertypes.Summary, 0, len(containers))
+	for _, ctr := range containers {
+		if slices.Contains(services, ctr.Labels[composeapi.ServiceLabel]) {
+			filtered = append(filtered, ctr)
+		}
+	}
+	return filtered
 }

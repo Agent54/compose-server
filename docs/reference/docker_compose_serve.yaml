@@ -25,6 +25,25 @@ options:
       experimentalcli: false
       kubernetes: false
       swarm: false
+    - option: gateway-port
+      value_type: int
+      default_value: "0"
+      description: TCP port on 127.0.0.1 for the HTTP application gateway
+      deprecated: false
+      hidden: false
+      experimental: false
+      experimentalcli: false
+      kubernetes: false
+      swarm: false
+    - option: gateway-socket
+      value_type: string
+      description: Unix socket path for the HTTP application gateway
+      deprecated: false
+      hidden: false
+      experimental: false
+      experimentalcli: false
+      kubernetes: false
+      swarm: false
     - option: guest-allow-path
       value_type: stringArray
       default_value: '[]'
@@ -60,6 +79,16 @@ options:
       value_type: int
       default_value: "0"
       description: Listen on the given TCP port instead of a unix socket
+      deprecated: false
+      hidden: false
+      experimental: false
+      experimentalcli: false
+      kubernetes: false
+      swarm: false
+    - option: relay-socket
+      value_type: string
+      description: |
+        Unix socket path of the guest CONNECT relay (dials containers directly when omitted)
       deprecated: false
       hidden: false
       experimental: false

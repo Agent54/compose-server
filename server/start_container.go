@@ -18,10 +18,10 @@ package serve
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"path/filepath"
+	"io/fs"
 	"slices"
-	"strings"
 
 	"github.com/compose-spec/compose-go/v2/types"
 	containertypes "github.com/moby/moby/api/types/container"
@@ -37,11 +37,15 @@ func (a *serverApp) startServiceContainer(ctx context.Context, projectName strin
 	if req.Container != "" || req.Path == "" {
 		return actionResponse{}, errdefs.InvalidParameter(fmt.Errorf("service start requires path and cannot include container"))
 	}
-	unlock, err := a.lockProjectMutation(ctx, projectName)
+	unlock, err := a.lockProjectMutation(ctx, projectName, serviceKeys(projectName, req.Service)...)
 	if err != nil {
 		return actionResponse{}, err
 	}
-	defer unlock()
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
 	buildID := a.builds.start(projectName, req.Service)
 	defer func() {
 		if startErr != nil {
@@ -53,23 +57,68 @@ func (a *serverApp) startServiceContainer(ctx context.Context, projectName strin
 	if err != nil {
 		return actionResponse{}, err
 	}
-	project, err := a.loadServiceProject(ctx, projectName, req.Path, req.Service, backend)
-	if err != nil {
-		return actionResponse{}, err
-	}
 	runtime, err := a.dockerRuntime()
 	if err != nil {
 		return actionResponse{}, err
 	}
-	ctr, err := ensureSingleServiceContainer(ctx, backend, runtime.client, project, req.Service)
+	project, err := a.loadServiceProject(ctx, projectName, req.Path, req.Service, backend)
+	if errors.Is(err, fs.ErrNotExist) || errdefs.IsNotFound(err) {
+		result, err = a.startExistingServiceContainer(ctx, projectName, req.Service, runtime.client, err)
+		if err != nil {
+			return actionResponse{}, err
+		}
+		a.invalidateRouteCache()
+		result.BuildID, result.BuildURL = buildID, buildURL(buildID)
+		return result, nil
+	}
+	if err != nil {
+		return actionResponse{}, err
+	}
+	existing, err := a.serviceContainers(ctx, projectName)
+	if err != nil {
+		return actionResponse{}, err
+	}
+	unlock, existing, err = a.establishCreateOwnership(ctx, project, unlock, existing, false)
+	if err != nil {
+		return actionResponse{}, err
+	}
+	ctr, err := a.ensureSingleServiceContainer(ctx, backend, project, req.Service, existing)
 	if err != nil {
 		return actionResponse{}, err
 	}
 	if err := backend.Start(ctx, project.Name, composeapi.StartOptions{Project: project, ContainerID: ctr.ID}); err != nil {
 		return actionResponse{}, err
 	}
+	a.invalidateRouteCache()
 	result = a.actionResult(project, project.Name, fmt.Sprintf("started container %s", containerDisplayName(ctr)))
 	result.BuildID, result.BuildURL = buildID, buildURL(buildID)
+	return result, nil
+}
+
+// startExistingServiceContainer handles a project whose Compose files no longer
+// exist anywhere. It starts the existing container as-is and reports the
+// missing files.
+func (a *serverApp) startExistingServiceContainer(ctx context.Context, name, service string, client mobyclient.APIClient, cause error) (actionResponse, error) {
+	containers, err := a.serviceContainers(ctx, name)
+	if err != nil {
+		return actionResponse{}, err
+	}
+	containers = slices.DeleteFunc(containers, func(ctr containertypes.Summary) bool {
+		return ctr.Labels[composeapi.ServiceLabel] != service
+	})
+	moved := a.movedContainers(containers)
+	if moved == nil {
+		return actionResponse{}, errdefs.NotFound(cause)
+	}
+	ctr, err := firstServiceContainer(containers)
+	if err != nil {
+		return actionResponse{}, withMovedProject(err, moved)
+	}
+	if _, err := client.ContainerStart(ctx, ctr.ID, mobyclient.ContainerStartOptions{}); err != nil {
+		return actionResponse{}, withMovedProject(err, moved)
+	}
+	result := a.actionResult(nil, name, fmt.Sprintf("started container %s", containerDisplayName(ctr)))
+	result.Moved = moved
 	return result, nil
 }
 
@@ -80,101 +129,66 @@ func (a *serverApp) loadServiceProject(ctx context.Context, name, path, service 
 	if err != nil {
 		return nil, err
 	}
-	project, err := loadComposeProject(ctx, backend, composeapi.ProjectLoadOptions{
+	options := composeapi.ProjectLoadOptions{
 		WorkingDir: ref.workingDir, ConfigPaths: ref.configPaths, Services: []string{service},
 		Offline: true, ProjectOptionsFns: runtimeProjectLoadOptions(),
-	})
+	}
+	project, err := a.loadConfiguredProject(ctx, backend, options, service)
+	if errors.Is(err, fs.ErrNotExist) {
+		// The directory was moved: find the project again by its name.
+		located, findErr := a.findProjectByName(ctx, backend, name)
+		if findErr != nil {
+			if errdefs.IsNotFound(findErr) {
+				return nil, err
+			}
+			return nil, findErr
+		}
+		options.WorkingDir, options.ConfigPaths = located.WorkingDir, located.ComposeFiles
+		project, err = a.loadConfiguredProject(ctx, backend, options, service)
+	}
 	if err != nil {
 		return nil, err
 	}
 	if project.Name != name {
 		return nil, errdefs.InvalidParameter(fmt.Errorf("project %q does not match requested project %q", project.Name, name))
 	}
-	project, err = project.WithSelectedServices([]string{service}, types.IgnoreDependencies)
-	if err != nil {
-		return nil, errdefs.InvalidParameter(err)
-	}
-	project, err = runtimeProject(project.WithoutUnnecessaryResources())
-	return project, err
+	return project, nil
 }
 
 // ensureSingleServiceContainer reuses replica one or creates it additively when
 // the entire project/service identity is absent. Other replicas are preserved.
-func ensureSingleServiceContainer(ctx context.Context, backend composeapi.Compose, client mobyclient.APIClient, project *types.Project, service string) (containertypes.Summary, error) {
+func (a *serverApp) ensureSingleServiceContainer(
+	ctx context.Context,
+	backend composeapi.Compose,
+	project *types.Project,
+	service string,
+	existing []containertypes.Summary,
+) (containertypes.Summary, error) {
 	selected, err := project.WithSelectedServices([]string{service}, types.IgnoreDependencies)
 	if err != nil {
 		return containertypes.Summary{}, errdefs.InvalidParameter(err)
 	}
-	containers, err := singleServiceContainers(ctx, client, project, service)
-	if err != nil {
-		return containertypes.Summary{}, err
-	}
+	containers := filterServiceContainers(existing, []string{service})
 	if len(containers) > 0 {
 		return firstServiceContainer(containers)
 	}
-
 	config := selected.Services[service]
 	config.SetScale(1)
 	selected.Services[service] = config
 	selected = selected.WithoutUnnecessaryResources()
-	if err := backend.Create(ctx, selected, composeapi.CreateOptions{
+	options := composeapi.CreateOptions{
 		Build:    &composeapi.BuildOptions{Services: []string{service}, Progress: "plain"},
 		Services: []string{service}, Recreate: composeapi.RecreateNever,
-		RecreateDependencies: composeapi.RecreateNever, IgnoreOrphans: true,
-		Additive: true,
-	}); err != nil {
+		RecreateDependencies: composeapi.RecreateNever, IgnoreOrphans: true, Additive: true,
+	}
+	if err := backend.Create(ctx, selected, options); err != nil {
 		return containertypes.Summary{}, err
 	}
-	containers, err = singleServiceContainers(ctx, client, project, service)
+	containers, err = a.serviceContainers(ctx, project.Name)
 	if err != nil {
 		return containertypes.Summary{}, err
 	}
-	return firstServiceContainer(containers)
-}
-
-// singleServiceContainers observes the same project/service identity as Create.
-// A config-file mismatch is an ownership conflict, not an absent container.
-func singleServiceContainers(ctx context.Context, client mobyclient.APIClient, project *types.Project, service string) ([]containertypes.Summary, error) {
-	containers, err := listProjectContainers(ctx, client, project.Name, true, []string{service})
-	if err != nil {
-		return nil, err
-	}
-	regular := make([]containertypes.Summary, 0, len(containers))
-	for _, ctr := range containers {
-		if ctr.Labels[composeapi.HookLabel] != "" {
-			continue
-		}
-		if !strings.EqualFold(ctr.Labels[composeapi.OneoffLabel], "true") {
-			if !sameConfigFiles(splitPathList(ctr.Labels[composeapi.ConfigFilesLabel]), project.ComposeFiles) {
-				return nil, errdefs.Conflict(fmt.Errorf("container %s belongs to project %q service %q with different config files", containerDisplayName(ctr), project.Name, service))
-			}
-			regular = append(regular, ctr)
-		}
-	}
-	return regular, nil
-}
-
-// Existing container labels can retain an in-tree symlink spelling while the
-// mapped server now returns canonical paths. Preserve ownership of the same
-// files without treating a genuinely different configuration as equivalent.
-func sameConfigFiles(labelled, requested []string) bool {
-	if slices.Equal(labelled, requested) {
-		return true
-	}
-	if len(labelled) != len(requested) {
-		return false
-	}
-	for index, path := range labelled {
-		left, err := filepath.EvalSymlinks(path)
-		if err != nil {
-			return false
-		}
-		right, err := filepath.EvalSymlinks(requested[index])
-		if err != nil || left != right {
-			return false
-		}
-	}
-	return true
+	return firstServiceContainer(filterServiceContainers(containers, []string{service}))
 }
 
 // firstServiceContainer selects replica one without converging the service scale.

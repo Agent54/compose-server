@@ -304,9 +304,10 @@ type CreateOptions struct {
 	QuietPull bool
 	// SkipProviders skips provider services during convergence (e.g. watch rebuild)
 	SkipProviders bool
-	// Additive rejects existing containers of enabled services and plans that
-	// modify existing resources. Only missing containers, networks and volumes
-	// may be created; resource replacement never prompts for confirmation.
+	// Additive rejects existing containers of targeted Services (while
+	// permitting existing dependencies) and rejects plans that modify or remove
+	// existing resources. Only missing containers, networks and volumes may be
+	// created; resource replacement never prompts for confirmation.
 	Additive bool
 }
 
@@ -612,6 +613,10 @@ type ContainerSummary struct {
 	Mounts       []string
 	Networks     []string
 	LocalVolumes int
+
+	// The first configured TCP port, independent of the current replica's host bindings.
+	ConfiguredTargetPort int    `json:",omitempty"`
+	AppProtocol          string `json:",omitempty"`
 }
 
 // PortPublishers is a slice of PortPublisher
@@ -745,6 +750,12 @@ const (
 	RecreateNever = "never"
 )
 
+// WatchScope describes one active watch on a project. Empty Services means the
+// whole project is watched as a single unit.
+type WatchScope struct {
+	Services []string `json:"services,omitempty"`
+}
+
 // Stack holds the name and state of a compose application/stack
 type Stack struct {
 	ID          string
@@ -753,6 +764,13 @@ type Stack struct {
 	ConfigFiles string
 	Reason      string
 	Watching    bool `json:"watching,omitempty"`
+	// WatchingServices lists the services covered by active watches
+	WatchingServices []string `json:"watchingServices,omitempty"`
+	// Watches lists each active watch scope (empty Services means whole-project watch)
+	Watches []WatchScope `json:"watches,omitempty"`
+	// MissingConfigFiles lists config files recorded on containers which no
+	// longer exist, because the project was moved or deleted
+	MissingConfigFiles []string `json:"missingConfigFiles,omitempty"`
 }
 
 // LogConsumer is a callback to process log messages from services

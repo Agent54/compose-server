@@ -46,6 +46,9 @@ const defaultMaxDepth = 4
 type serveConfig struct {
 	rootDir         string
 	socketPath      string
+	gatewaySocket   string
+	gatewayPort     int
+	relaySocket     string
 	guestStacksPath string
 	guestAllowPaths []string
 	maxDepth        int
@@ -58,6 +61,9 @@ func NewCommand(dockerCli command.Cli, backendOptions func() []composepkg.Option
 	var (
 		port            int
 		socketPath      string
+		gatewaySocket   string
+		gatewayPort     int
+		relaySocket     string
 		guestStacksPath string
 		guestAllowPaths []string
 		maxDepth        int
@@ -77,6 +83,9 @@ func NewCommand(dockerCli command.Cli, backendOptions func() []composepkg.Option
 			cfg := serveConfig{
 				rootDir:         ".",
 				socketPath:      socketPath,
+				gatewaySocket:   gatewaySocket,
+				gatewayPort:     gatewayPort,
+				relaySocket:     relaySocket,
 				guestStacksPath: guestStacksPath,
 				guestAllowPaths: slices.Clone(guestAllowPaths),
 				maxDepth:        maxDepth,
@@ -97,8 +106,12 @@ func NewCommand(dockerCli command.Cli, backendOptions func() []composepkg.Option
 			if err != nil {
 				return err
 			}
+			gatewayTarget, err := gatewayTargetForConfig(cfg)
+			if err != nil {
+				return err
+			}
 
-			srv, err := newHTTPServer(target, cfg, func(extraOpts ...composepkg.Option) (composeapi.Compose, error) {
+			srv, err := newHTTPServer(target, gatewayTarget, cfg, func(extraOpts ...composepkg.Option) (composeapi.Compose, error) {
 				opts := append(slices.Clone(backendOpts), composepkg.WithEventProcessor(noopEventProcessor{}))
 				opts = append(opts, extraOpts...)
 				return composepkg.NewComposeService(dockerCli, opts...)
@@ -115,6 +128,9 @@ func NewCommand(dockerCli command.Cli, backendOptions func() []composepkg.Option
 			}
 
 			_, _ = fmt.Fprintf(dockerCli.Out(), "Compose API listening on %s\n", target.display())
+			if gatewayTarget.network != "" {
+				_, _ = fmt.Fprintf(dockerCli.Out(), "Application gateway listening on %s\n", gatewayTarget.display())
+			}
 			_, _ = fmt.Fprintf(dockerCli.Out(), "Serve root: %s\n", cfg.rootDir)
 			_, _ = fmt.Fprintf(dockerCli.Out(), "Max depth: %d\n", cfg.maxDepth)
 			_, _ = fmt.Fprintf(dockerCli.Out(), "Excluded dirs: %s\n", strings.Join(cfg.excludedDir, ", "))
@@ -125,6 +141,9 @@ func NewCommand(dockerCli command.Cli, backendOptions func() []composepkg.Option
 	}
 	cmd.Flags().IntVarP(&port, "port", "p", 0, "Listen on the given TCP port instead of a unix socket")
 	cmd.Flags().StringVar(&socketPath, "socket", "", "Unix socket path (defaults to DIR/compose.sock)")
+	cmd.Flags().StringVar(&gatewaySocket, "gateway-socket", "", "Unix socket path for the HTTP application gateway")
+	cmd.Flags().IntVar(&gatewayPort, "gateway-port", 0, "TCP port on 127.0.0.1 for the HTTP application gateway")
+	cmd.Flags().StringVar(&relaySocket, "relay-socket", "", "Unix socket path of the guest CONNECT relay (dials containers directly when omitted)")
 	cmd.Flags().StringVar(&guestStacksPath, "guest-stacks-path", "", "Translate stack bind sources to this guest directory")
 	cmd.Flags().StringArrayVar(&guestAllowPaths, "guest-allow-path", nil, "Guest-local bind source directory allowed without host path translation; repeat to allow multiple paths")
 	cmd.Flags().IntVar(&maxDepth, "max-depth", defaultMaxDepth, "Maximum directory depth to crawl for Compose files")
@@ -133,7 +152,7 @@ func NewCommand(dockerCli command.Cli, backendOptions func() []composepkg.Option
 	return cmd
 }
 
-func newHTTPServer(target serveTarget, cfg serveConfig, backend backendFactory, stats statsRuntimeFactory, statusf func(string, ...any)) (*httpServer, error) {
+func newHTTPServer(target, gatewayTarget serveTarget, cfg serveConfig, backend backendFactory, stats statsRuntimeFactory, statusf func(string, ...any)) (*httpServer, error) {
 	versionMiddleware, err := middleware.NewVersionMiddleware(internal.Version, api.DefaultVersion, api.MinSupportedAPIVersion)
 	if err != nil {
 		return nil, err
@@ -144,17 +163,25 @@ func newHTTPServer(target serveTarget, cfg serveConfig, backend backendFactory, 
 
 	app := newServerApp(cfg, backend, stats)
 	if statusf != nil {
+		app.warnf = statusf
 		app.setWatchMirror(func(msg sseMessage) {
 			statusf("%s\n", formatWatchMirrorMessage(msg))
 		})
 	}
 	mux := server.CreateMux(context.Background(), newRouter(app))
-	return &httpServer{
+	srv := &httpServer{
 		target:  target,
 		server:  &http.Server{Handler: wrapCORS(mux, cfg.allowedOrigins)},
 		app:     app,
 		statusf: statusf,
-	}, nil
+	}
+	if gatewayTarget.network != "" {
+		gateway := newAppGateway(app, cfg.relaySocket, gatewayTarget.network == "unix")
+		srv.gateway = gateway
+		srv.gatewayTarget = gatewayTarget
+		srv.gatewayServer = &http.Server{Handler: gateway}
+	}
+	return srv, nil
 }
 
 func formatWatchMirrorMessage(msg sseMessage) string {
@@ -221,6 +248,22 @@ func serveTargetForConfig(cfg serveConfig, port int) (serveTarget, error) {
 	return serveTarget{network: "unix", address: socketPath}, nil
 }
 
+func gatewayTargetForConfig(cfg serveConfig) (serveTarget, error) {
+	if cfg.gatewayPort < 0 || cfg.gatewayPort > 65535 {
+		return serveTarget{}, fmt.Errorf("invalid gateway port %d", cfg.gatewayPort)
+	}
+	if cfg.gatewaySocket != "" && cfg.gatewayPort != 0 {
+		return serveTarget{}, fmt.Errorf("--gateway-socket and --gateway-port cannot both be set")
+	}
+	if cfg.gatewayPort != 0 {
+		return serveTarget{network: "tcp", address: fmt.Sprintf("127.0.0.1:%d", cfg.gatewayPort)}, nil
+	}
+	if cfg.gatewaySocket != "" {
+		return serveTarget{network: "unix", address: cfg.gatewaySocket}, nil
+	}
+	return serveTarget{}, nil
+}
+
 func socketPathForDir(dir string) (string, error) {
 	if dir != "" {
 		return filepath.Join(dir, "compose.sock"), nil
@@ -245,6 +288,7 @@ func ensureSocketDir(socketPath string) error {
 
 func mergeStacks(existing []composeapi.Stack, discovered []composeapi.Stack) []composeapi.Stack {
 	indices := map[string]int{}
+	hasDiscoveredConfig := map[string]bool{}
 	merged := make([]composeapi.Stack, 0, len(existing)+len(discovered))
 	for _, stack := range existing {
 		merged = append(merged, stack)
@@ -252,12 +296,14 @@ func mergeStacks(existing []composeapi.Stack, discovered []composeapi.Stack) []c
 	}
 	for _, stack := range discovered {
 		if index, ok := indices[stack.Name]; ok {
-			// Runtime state is authoritative for status, but it only knows about
-			// compose files attached to currently listed containers. Preserve the
-			// complete set found by discovery so a stopped project variant does not
-			// disappear from the API while another variant is still running.
-			merged[index].ConfigFiles = mergeConfigFiles(merged[index].ConfigFiles, stack.ConfigFiles)
-			// Keep load errors of other variants visible next to the runtime status.
+			// A discovered project owns one ordered config file list. Runtime state
+			// supplies container status; failed loads and duplicates supply diagnostics
+			// only and must never transfer ownership or concatenate files across
+			// unrelated directories.
+			if stack.Status != "error" && stack.ConfigFiles != "" && !hasDiscoveredConfig[stack.Name] {
+				merged[index].ConfigFiles = stack.ConfigFiles
+				hasDiscoveredConfig[stack.Name] = true
+			}
 			if stack.Reason != "" {
 				merged[index].Reason = strings.TrimPrefix(merged[index].Reason+"\n"+stack.Reason, "\n")
 			}
@@ -265,6 +311,9 @@ func mergeStacks(existing []composeapi.Stack, discovered []composeapi.Stack) []c
 		}
 		merged = append(merged, stack)
 		indices[stack.Name] = len(merged) - 1
+		if stack.Status != "error" && stack.ConfigFiles != "" {
+			hasDiscoveredConfig[stack.Name] = true
+		}
 	}
 	slices.SortFunc(merged, func(a, b composeapi.Stack) int {
 		if a.Name < b.Name {
@@ -276,18 +325,6 @@ func mergeStacks(existing []composeapi.Stack, discovered []composeapi.Stack) []c
 		return 0
 	})
 	return merged
-}
-
-func mergeConfigFiles(values ...string) string {
-	files := make([]string, 0)
-	for _, value := range values {
-		for _, file := range splitPathList(value) {
-			if !slices.Contains(files, file) {
-				files = append(files, file)
-			}
-		}
-	}
-	return strings.Join(files, ",")
 }
 
 func newDiscoveryOptions(cfg serveConfig) discoveryOptions {
