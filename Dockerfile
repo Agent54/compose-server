@@ -32,7 +32,6 @@ FROM --platform=${BUILDPLATFORM} tonistiigi/xx:${XX_VERSION} AS xx
 FROM crazymax/osxcross:15.5-alpine AS osxcross
 
 FROM golangci/golangci-lint:${GOLANGCI_LINT_VERSION}-alpine AS golangci-lint
-FROM ghcr.io/google/addlicense:${ADDLICENSE_VERSION} AS addlicense
 
 FROM --platform=${BUILDPLATFORM} golang:${GO_VERSION}-alpine3.23 AS base
 COPY --from=xx / /
@@ -47,6 +46,13 @@ RUN apk add --no-cache \
       protobuf-dev
 WORKDIR /src
 ENV CGO_ENABLED=0
+
+# The published addlicense v1.0.0 image only provides an amd64 binary.
+FROM base AS addlicense
+ARG ADDLICENSE_VERSION
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    GOBIN=/app go install github.com/google/addlicense@${ADDLICENSE_VERSION}
 
 FROM base AS build-base
 COPY go.* .
