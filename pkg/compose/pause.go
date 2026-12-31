@@ -32,19 +32,28 @@ func (s *composeService) Pause(ctx context.Context, projectName string, options 
 	}, "pause", s.events)
 }
 
-func (s *composeService) pause(ctx context.Context, projectName string, options api.PauseOptions) error {
+func (s *composeService) pauseTargets(ctx context.Context, projectName string, options api.PauseOptions, eligible container.ContainerState) (Containers, error) {
 	containers, err := s.getContainers(ctx, projectName, oneOffExclude, false, options.Services...)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if options.Project != nil {
 		containers = containers.filter(isService(options.Project.ServiceNames()...))
 	}
+	if options.SkipIneligible {
+		containers = containers.filter(func(ctr container.Summary) bool {
+			return ctr.State == eligible
+		})
+	}
+	return containers, nil
+}
 
-	containers = containers.filter(func(ctr container.Summary) bool {
-		return ctr.State == container.StateRunning
-	})
+func (s *composeService) pause(ctx context.Context, projectName string, options api.PauseOptions) error {
+	containers, err := s.pauseTargets(ctx, projectName, options, container.StateRunning)
+	if err != nil {
+		return err
+	}
 	return forEachContainerConcurrent(ctx, containers, func(ctx context.Context, ctr container.Summary) error {
 		_, err := s.apiClient().ContainerPause(ctx, ctr.ID, client.ContainerPauseOptions{})
 		if err == nil {
@@ -61,18 +70,10 @@ func (s *composeService) UnPause(ctx context.Context, projectName string, option
 }
 
 func (s *composeService) unPause(ctx context.Context, projectName string, options api.PauseOptions) error {
-	containers, err := s.getContainers(ctx, projectName, oneOffExclude, false, options.Services...)
+	containers, err := s.pauseTargets(ctx, projectName, options, container.StatePaused)
 	if err != nil {
 		return err
 	}
-
-	if options.Project != nil {
-		containers = containers.filter(isService(options.Project.ServiceNames()...))
-	}
-
-	containers = containers.filter(func(ctr container.Summary) bool {
-		return ctr.State == container.StatePaused
-	})
 	return forEachContainerConcurrent(ctx, containers, func(ctx context.Context, ctr container.Summary) error {
 		_, err := s.apiClient().ContainerUnpause(ctx, ctr.ID, client.ContainerUnpauseOptions{})
 		if err == nil {

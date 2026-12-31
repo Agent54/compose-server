@@ -123,8 +123,9 @@ func TestPauseAndResumeMixedReplicas(t *testing.T) {
 	engine.EXPECT().ContainerPause(gomock.Any(), running.ID, gomock.Any()).Return(client.ContainerPauseResult{}, nil)
 	engine.EXPECT().ContainerUnpause(gomock.Any(), paused.ID, gomock.Any()).Return(client.ContainerUnpauseResult{}, nil)
 
-	assert.NilError(t, svc.Pause(t.Context(), "prj", api.PauseOptions{}))
-	assert.NilError(t, svc.UnPause(t.Context(), "prj", api.PauseOptions{}))
+	options := api.PauseOptions{SkipIneligible: true}
+	assert.NilError(t, svc.Pause(t.Context(), "prj", options))
+	assert.NilError(t, svc.UnPause(t.Context(), "prj", options))
 }
 
 func TestStartService_AlreadyRunningIsSilent(t *testing.T) {

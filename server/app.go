@@ -710,8 +710,9 @@ func (a *serverApp) pauseProject(ctx context.Context, projectName string, req pr
 	}
 	for _, target := range scope.targets {
 		if err := scope.backend.Pause(ctx, scope.name, composeapi.PauseOptions{
-			Project:  target.project,
-			Services: target.services,
+			Project:        target.project,
+			Services:       target.services,
+			SkipIneligible: true,
 		}); err != nil {
 			return actionResponse{}, withMovedProject(err, scope.moved)
 		}
@@ -735,8 +736,9 @@ func (a *serverApp) unpauseProject(ctx context.Context, projectName string, req 
 	}
 	for _, target := range scope.targets {
 		if err := scope.backend.UnPause(ctx, scope.name, composeapi.PauseOptions{
-			Project:  target.project,
-			Services: target.services,
+			Project:        target.project,
+			Services:       target.services,
+			SkipIneligible: true,
 		}); err != nil {
 			return actionResponse{}, withMovedProject(err, scope.moved)
 		}

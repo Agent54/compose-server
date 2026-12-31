@@ -102,8 +102,9 @@ func TestActionsWorkOnContainersOfMovedProject(t *testing.T) {
 			f.backend.EXPECT().Stop(gomock.Any(), "demo", composeapi.StopOptions{Services: []string{"web"}}).Return(nil)
 			f.backend.EXPECT().Restart(gomock.Any(), "demo", composeapi.RestartOptions{Services: []string{"web"}}).Return(nil)
 			f.backend.EXPECT().Down(gomock.Any(), "demo", composeapi.DownOptions{Services: []string{"web"}}).Return(nil)
-			f.backend.EXPECT().Pause(gomock.Any(), "demo", composeapi.PauseOptions{Services: []string{"web"}}).Return(nil)
-			f.backend.EXPECT().UnPause(gomock.Any(), "demo", composeapi.PauseOptions{Services: []string{"web"}}).Return(nil)
+			pauseOptions := composeapi.PauseOptions{Services: []string{"web"}, SkipIneligible: true}
+			f.backend.EXPECT().Pause(gomock.Any(), "demo", pauseOptions).Return(nil)
+			f.backend.EXPECT().UnPause(gomock.Any(), "demo", pauseOptions).Return(nil)
 			f.backend.EXPECT().Kill(gomock.Any(), "demo", composeapi.KillOptions{Services: []string{"web"}}).Return(nil)
 			for name, action := range map[string]func(context.Context, string, projectActionRequest) (actionResponse, error){
 				"start": f.app.startProject, "stop": f.app.stopProject, "restart": f.app.restartProject, "down": f.app.downProject,

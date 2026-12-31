@@ -693,10 +693,13 @@ type LogOptions struct {
 
 // PauseOptions group options of the Pause API
 type PauseOptions struct {
-	// Services passed in the command line to be started
+	// Services to pause or unpause
 	Services []string
 	// Project is the compose project used to define this app. Might be nil if user ran command just with project name
 	Project *types.Project
+	// SkipIneligible limits pause to running replicas and unpause to paused replicas.
+	// By default the engine reports invalid state transitions.
+	SkipIneligible bool
 }
 
 // ExportOptions group options of the Export API
