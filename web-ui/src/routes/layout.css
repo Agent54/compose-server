@@ -53,6 +53,46 @@ select {
 	box-sizing: border-box;
 }
 
+/* Native overlay scrollbars can expand and paint an opaque track on hover.
+   Non-auto standard scrollbar properties override WebKit's fixed dimensions. */
+@supports selector(::-webkit-scrollbar) {
+	::-webkit-scrollbar {
+		width: 8px;
+		height: 8px;
+		background: transparent;
+	}
+
+	::-webkit-scrollbar-track,
+	::-webkit-scrollbar-corner {
+		background: transparent;
+	}
+
+	::-webkit-scrollbar-thumb {
+		border: 1px solid transparent;
+		border-radius: 999px;
+		background: var(--app-text-subtle) padding-box;
+	}
+
+	::-webkit-scrollbar-thumb:hover {
+		background-color: var(--app-text-muted);
+	}
+}
+
+@supports not selector(::-webkit-scrollbar) {
+	* {
+		scrollbar-width: thin;
+		scrollbar-color: var(--app-text-subtle) transparent;
+	}
+}
+
+/* Keep xterm's 14px drag target, but paint only the central 6px. Its injected
+   theme resets the background shorthand on hover and while dragging. */
+.xterm .xterm-scrollable-element > .scrollbar.vertical > .slider {
+	border-inline: 4px solid transparent;
+	border-radius: 999px;
+	background-clip: padding-box !important;
+}
+
 #svelte {
 	height: 100%;
 }
