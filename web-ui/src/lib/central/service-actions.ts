@@ -79,14 +79,20 @@ export function isServiceIndependentlyWatched(
 	return serviceWatchCoverage(project, serviceName).kind === 'independent';
 }
 
+function startWatchAction(project: Pick<ComposeProject, 'containersOnly'>, name: string): WatchControlAction {
+	return project.containersOnly
+		? { kind: 'blocked', label: 'Watching requires a matching Compose configuration' }
+		: { kind: 'start', label: `Watch ${name}` };
+}
+
 export function serviceWatchAction(
-	project: Pick<ComposeProject, 'name' | 'watches'>,
+	project: Pick<ComposeProject, 'name' | 'watches' | 'containersOnly'>,
 	serviceName: string
 ): WatchControlAction {
 	const coverage = serviceWatchCoverage(project, serviceName);
 	switch (coverage.kind) {
 		case 'none':
-			return { kind: 'start', label: `Watch ${serviceName}` };
+			return startWatchAction(project, serviceName);
 		case 'independent':
 			return { kind: 'stop', label: `Stop watching ${serviceName}` };
 		case 'project':
@@ -103,7 +109,7 @@ export function serviceWatchAction(
 }
 
 export function projectWatchAction(
-	project: Pick<ComposeProject, 'name' | 'watches'>
+	project: Pick<ComposeProject, 'name' | 'watches' | 'containersOnly'>
 ): WatchControlAction {
 	if (isProjectWatchActive(project)) {
 		return { kind: 'stop', label: `Stop watching ${project.name}` };
@@ -111,7 +117,7 @@ export function projectWatchAction(
 	if (project.watches.length > 0) {
 		return { kind: 'stop', label: `Stop all watches in ${project.name}` };
 	}
-	return { kind: 'start', label: `Watch ${project.name}` };
+	return startWatchAction(project, project.name);
 }
 
 function watchedMutationBlockReason(
@@ -244,12 +250,14 @@ function lifecycleActions(
 }
 
 export function getServiceActions(
-	project: Pick<ComposeProject, 'name' | 'watches'>,
+	project: Pick<ComposeProject, 'name' | 'watches' | 'containersOnly'>,
 	service: Pick<ComposeService, 'serviceName' | 'state'>
 ): ComposeActions {
 	const name = service.serviceName;
 	const coverage = serviceWatchCoverage(project, name);
-	const rebuild = broaderWatchRebuildBlockReason(project, coverage);
+	const rebuild = project.containersOnly
+		? watchedMutationBlockReason(project, name, coverage, 'restarting')
+		: broaderWatchRebuildBlockReason(project, coverage);
 	return {
 		...lifecycleActions(name, new Set([service.state]), stopServiceLabel(project, name, coverage), {
 			start: service.state === 'uncreated'
@@ -265,12 +273,12 @@ export function getServiceActions(
 }
 
 export function getProjectActions(
-	project: Pick<ComposeProject, 'name' | 'state' | 'statusLabel' | 'watches'>
+	project: Pick<ComposeProject, 'name' | 'state' | 'statusLabel' | 'watches' | 'containersOnly'>
 ): ComposeActions {
 	const { name } = project;
 	const watching = project.watches.length > 0;
-	const rebuild = watching && !isProjectWatchActive(project)
-		? `Active service watches in ${name} — stop watches before modifying ${name}`
+	const rebuild = watching && (project.containersOnly || !isProjectWatchActive(project))
+		? `Active watches in ${name} — stop watches before modifying ${name}`
 		: undefined;
 	const stopLabel = watching ? `Stop ${name} (stops watches)` : `Stop ${name}`;
 	return {

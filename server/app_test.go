@@ -154,7 +154,7 @@ services:
 	f.backend.EXPECT().Ps(gomock.Any(), "demo", gomock.Any()).Return([]composeapi.ContainerSummary{{
 		Service: "web", Publishers: composeapi.PortPublishers{{TargetPort: 9090, PublishedPort: 49153, Protocol: "tcp"}},
 	}}, nil)
-	rows, err := f.app.psProject(t.Context(), "demo", dir, nil, true, nil)
+	rows, err := f.app.psProject(t.Context(), "demo", psRequest{path: dir, all: true})
 	assert.NilError(t, err)
 	assert.Equal(t, len(rows), 1)
 	assert.Equal(t, rows[0].ConfiguredTargetPort, 3000)
@@ -175,7 +175,7 @@ services:
 		Service: "web", State: containertypes.StateRunning,
 		Publishers: composeapi.PortPublishers{{TargetPort: 3000, Protocol: "tcp"}},
 	}}, nil)
-	rows, err := f.app.psProject(t.Context(), "demo", dir, nil, true, nil)
+	rows, err := f.app.psProject(t.Context(), "demo", psRequest{path: dir, all: true})
 	assert.NilError(t, err)
 	assert.Equal(t, len(rows), 1)
 	assert.Equal(t, rows[0].ConfiguredTargetPort, 0)
@@ -227,7 +227,7 @@ func TestPSUsesKnownComposePathsWithoutDiscovery(t *testing.T) {
 				return []composeapi.ContainerSummary{{ID: "running-web", Name: "demo-web-1", Service: "web", Project: "demo", State: containertypes.StateRunning}}, nil
 			})
 
-			containers, err := app.psProject(t.Context(), "demo", strings.Join(paths, ","), nil, true, nil)
+			containers, err := app.psProject(t.Context(), "demo", psRequest{path: strings.Join(paths, ","), all: true})
 			assert.NilError(t, err)
 			assert.Equal(t, len(containers), len(tc.groups))
 			assert.Equal(t, containers[0].ID, "running-web")

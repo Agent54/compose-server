@@ -166,7 +166,7 @@ func TestDiscoverProjectsAbortsOnCanceledContext(t *testing.T) {
 
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, _, err := f.app.discoverProjects(canceled, f.backend)
+	_, _, err := f.app.discoverProjects(canceled, f.backend, nil)
 	assert.ErrorIs(t, err, context.Canceled)
 }
 

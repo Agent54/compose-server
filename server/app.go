@@ -33,6 +33,7 @@ import (
 	"time"
 
 	composecli "github.com/compose-spec/compose-go/v2/cli"
+	"github.com/compose-spec/compose-go/v2/loader"
 	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/cli/opts"
 	"github.com/docker/docker/api/server/httputils"
@@ -78,9 +79,6 @@ type upRequest struct {
 	Watch         bool     `json:"watch,omitempty"`
 	RemoveOrphans bool     `json:"removeOrphans,omitempty"`
 	Async         bool     `json:"async,omitempty"`
-	// additive restricts creation to missing resources so automatic startup
-	// never removes or recreates existing containers, networks, or volumes.
-	additive bool
 }
 
 type watchRequest struct {
@@ -184,31 +182,32 @@ func (a *serverApp) listStacks(ctx context.Context, options composeapi.ListOptio
 	if err != nil {
 		return nil, err
 	}
-	projects, failures, err := a.discoverProjects(ctx, backend)
+	display := make(map[*types.Project]projectDisplay)
+	projects, failures, err := a.discoverProjects(ctx, backend, display)
 	if err != nil {
 		return nil, err
 	}
 	owners := a.indexExistingStacks(existing)
+	a.markRenamedStacks(existing, projects)
 	discovered := make([]composeapi.Stack, 0, len(projects)+len(failures))
 	for _, copies := range projectsByName(projects, owners) {
 		if owner, ok := owners.byName[copies[0].Name]; ok && owner.present && canonicalPath(projectDir(copies[0])) != owner.dir {
 			// The running owner's files still exist on disk (e.g. temporarily invalid YAML),
 			// so other discovered checkouts must report a duplicate diagnostic without
 			// taking over the stack's ConfigFiles.
-			dirs := []string{owner.dir}
-			for _, project := range copies {
-				dirs = append(dirs, projectDir(project))
-			}
 			discovered = append(discovered, composeapi.Stack{
 				Name:   copies[0].Name,
 				Status: "error",
-				Reason: duplicateProjectReasonDirs(copies[0].Name, dirs),
+				Reason: a.duplicateProjectReason(copies, owner.dir),
 			})
 			continue
 		}
 		stack := composepkg.StackForLoadedProject(copies[0], "uncreated")
+		info := display[copies[0]]
+		stack.Group = info.group
+		stack.CheckoutKind = info.checkoutKind
 		if len(copies) > 1 {
-			stack.Reason = duplicateProjectReason(copies)
+			stack.Reason = a.duplicateProjectReason(copies, "")
 		}
 		discovered = append(discovered, stack)
 	}
@@ -233,6 +232,28 @@ func (a *serverApp) listStacks(ctx context.Context, options composeapi.ListOptio
 		stacks[i].Watches = state.scopes
 	}
 	return stacks, nil
+}
+
+// The primary file identifies the stack even when overrides change. A custom
+// -f stack can share a directory or an override with the default stack.
+func (a *serverApp) markRenamedStacks(existing []composeapi.Stack, projects []*types.Project) {
+	declared := make(map[string]string, len(projects))
+	for _, project := range projects {
+		if len(project.ComposeFiles) > 0 {
+			declared[canonicalPath(project.ComposeFiles[0])] = project.Name
+		}
+	}
+	for i, stack := range existing {
+		primary, _, _ := strings.Cut(stack.ConfigFiles, ",")
+		host, ok := a.hostComposePath(strings.TrimSpace(primary))
+		if !ok {
+			continue
+		}
+		if name := declared[canonicalPath(host)]; name != "" && name != stack.Name {
+			existing[i].ContainersOnly = true
+			existing[i].Reason = fmt.Sprintf("The Compose configuration now declares project %q. Only existing containers belong to %q.", name, stack.Name)
+		}
+	}
 }
 
 type existingOwner struct {
@@ -301,19 +322,35 @@ func projectsByName(projects []*types.Project, owners existingOwnerIndex) [][]*t
 	return grouped
 }
 
-func duplicateProjectReason(copies []*types.Project) string {
-	dirs := make([]string, 0, len(copies))
-	for _, project := range copies {
-		dirs = append(dirs, projectDir(project))
+// Suggest one expression for the shared Compose file. Suffixes keep the
+// main name only when at most one checkout expands the suffix to empty.
+func (a *serverApp) duplicateProjectReason(copies []*types.Project, ownerDir string) string {
+	name := copies[0].Name
+	var dirs []string
+	ids := make(map[string]bool)
+	mains := 0
+	add := func(dir, id, suffix string) {
+		dirs = append(dirs, dir)
+		ids[id] = true
+		if suffix == "" {
+			mains++
+		}
 	}
-	return duplicateProjectReasonDirs(copies[0].Name, dirs)
-}
-
-func duplicateProjectReasonDirs(name string, dirs []string) string {
-	return fmt.Sprintf(
-		"project name %q is declared by more than one directory: %s. Give the copies their own name, e.g. `name: %s${%s--local}`",
-		name, strings.Join(dirs, ", "), name, projectSuffixEnv,
-	)
+	if ownerDir != "" {
+		owner := a.identityForDir(ownerDir)
+		add(ownerDir, owner.id, owner.suffix(a.checkoutKind(owner)))
+	}
+	for _, project := range copies {
+		add(projectDir(project), project.Environment[projectIDEnv], project.Environment[projectSuffixEnv])
+	}
+	reason := fmt.Sprintf("project name %q is declared by more than one directory: %s. ", name, strings.Join(dirs, ", "))
+	if ids[""] || len(ids) != len(dirs) {
+		return reason + "Use distinct project names in these directories."
+	}
+	if mains > 1 {
+		return reason + fmt.Sprintf("Use `name: %s-${%s:-local}` in every copy.", name, projectIDEnv)
+	}
+	return reason + fmt.Sprintf("Use `name: %s${%s--local}` in every copy.", name, projectSuffixEnv)
 }
 
 func (a *serverApp) upProject(ctx context.Context, req upRequest) (actionResponse, error) {
@@ -426,7 +463,7 @@ func (a *serverApp) prepareUpBuild(req upRequest, project *types.Project) (strin
 func (a *serverApp) executeUp(ctx context.Context, backend composeapi.Compose, project *types.Project, buildID string, req upRequest) error {
 	var upErr error
 	if len(req.Services) > 0 {
-		upErr = a.upServices(ctx, backend, project, req.Services, req.Build, req.additive)
+		upErr = a.upServices(ctx, backend, project, req.Services, req.Build)
 	} else {
 		upErr = a.upWholeProject(ctx, backend, project, req.Build, req.RemoveOrphans)
 	}
@@ -828,16 +865,34 @@ func (a *serverApp) commitProject(ctx context.Context, projectName string, req c
 	}, nil
 }
 
-func (a *serverApp) psProject(ctx context.Context, projectName string, path string, services []string, all bool, statuses []string) ([]composeapi.ContainerSummary, error) {
-	project, backend, name, err := a.resolvePSProject(ctx, projectName, path)
+type psRequest struct {
+	path           string
+	services       []string
+	all            bool
+	statuses       []string
+	containersOnly bool
+}
+
+func (a *serverApp) psProject(ctx context.Context, name string, req psRequest) ([]composeapi.ContainerSummary, error) {
+	var project *types.Project
+	var backend composeapi.Compose
+	var err error
+	if req.containersOnly {
+		if err := a.validateRequestPaths(req.path); err != nil {
+			return nil, err
+		}
+		backend, err = a.backend()
+	} else {
+		project, backend, name, err = a.resolvePSProject(ctx, name, req.path)
+	}
 	if err != nil {
 		return nil, err
 	}
-	includeAll := all || len(statuses) > 0
+	includeAll := req.all || len(req.statuses) > 0
 	containers, err := backend.Ps(ctx, name, composeapi.PsOptions{
 		Project:  project,
 		All:      includeAll,
-		Services: services,
+		Services: req.services,
 	})
 	if err != nil {
 		if project == nil || !errdefs.IsNotFound(err) {
@@ -846,7 +901,7 @@ func (a *serverApp) psProject(ctx context.Context, projectName string, path stri
 		containers = nil
 	}
 	if project != nil && (includeAll || len(containers) == 0) {
-		containers = mergeProjectContainers(containers, parsedProjectContainers(project, services))
+		containers = mergeProjectContainers(containers, parsedProjectContainers(project, req.services))
 	}
 	if project != nil {
 		for i := range containers {
@@ -861,8 +916,8 @@ func (a *serverApp) psProject(ctx context.Context, projectName string, path stri
 			}
 		}
 	}
-	if len(statuses) > 0 {
-		containers = filterByStatus(containers, statuses)
+	if len(req.statuses) > 0 {
+		containers = filterByStatus(containers, req.statuses)
 	}
 	slices.SortFunc(containers, func(a, b composeapi.ContainerSummary) int {
 		if a.Name < b.Name {
@@ -965,7 +1020,7 @@ func (a *serverApp) streamLogs(ctx context.Context, projectName string, req logs
 
 // resolvePSProject resolves a project for requests that only read or address
 // existing containers. Docker still has the containers after the Compose files
-// are deleted, broken or duplicated, so they stay addressable by project name.
+// are deleted, broken, renamed or duplicated, so they stay addressable by project name.
 func (a *serverApp) resolvePSProject(ctx context.Context, projectName, requestPath string) (*types.Project, composeapi.Compose, string, error) {
 	backend, err := a.backend()
 	if err != nil {
@@ -1091,7 +1146,11 @@ func (a *serverApp) watchWholeProject(
 // resolves runtime env, and labels the services with the checkout's project ID.
 // Names are never rewritten: the Compose files own them.
 func (a *serverApp) loadConfiguredProject(ctx context.Context, backend composeapi.Compose, options composeapi.ProjectLoadOptions, selectedServices ...string) (*types.Project, error) {
-	options, identity := a.withIdentity(options)
+	options, identity, _ := a.withIdentity(options)
+	return loadIdentifiedProject(ctx, backend, options, identity, selectedServices...)
+}
+
+func loadIdentifiedProject(ctx context.Context, backend composeapi.Compose, options composeapi.ProjectLoadOptions, identity projectIdentity, selectedServices ...string) (*types.Project, error) {
 	project, err := loadComposeProject(ctx, backend, options)
 	if err != nil {
 		return nil, newProjectLoadError(err)
@@ -1146,7 +1205,19 @@ func (a *serverApp) resolveLoadedProject(ctx context.Context, backend composeapi
 		return nil, err
 	}
 	if projectName != "" && project.Name != projectName {
-		return nil, errdefs.InvalidParameter(fmt.Errorf("project %q does not match requested project %q", project.Name, projectName))
+		mismatch := fmt.Errorf("project %q does not match requested project %q", project.Name, projectName)
+		// A name change leaves the old containers in this directory without a
+		// matching model. Only existing-container operations can still use them.
+		containers, err := a.serviceContainers(ctx, projectName)
+		if err != nil {
+			return nil, err
+		}
+		for _, ctr := range containers {
+			if a.sameProjectDir(ctr.Labels, project) {
+				return nil, newProjectLoadError(mismatch)
+			}
+		}
+		return nil, errdefs.InvalidParameter(mismatch)
 	}
 	return project, nil
 }
@@ -1166,7 +1237,7 @@ func (a *serverApp) resolveProject(ctx context.Context, projectName, requestPath
 // findProjectByName finds the one discovered directory that declares a project
 // name. Several directories declaring it is a conflict the user has to resolve.
 func (a *serverApp) findProjectByName(ctx context.Context, backend composeapi.Compose, projectName string) (*types.Project, error) {
-	discovered, failures, err := a.discoverProjects(ctx, backend)
+	discovered, failures, err := a.discoverProjects(ctx, backend, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1180,14 +1251,19 @@ func (a *serverApp) findProjectByName(ctx context.Context, backend composeapi.Co
 	case 1:
 		return copies[0], nil
 	default:
-		return nil, errdefs.Conflict(errors.New(duplicateProjectReason(copies)))
+		return nil, errdefs.Conflict(errors.New(a.duplicateProjectReason(copies, "")))
 	}
 }
 
+type projectDisplay struct {
+	group        string
+	checkoutKind string
+}
+
 // discoverProjects loads the default Compose project of every discovered
-// directory beneath the serve root. Directories that fail to load are returned
-// as failures.
-func (a *serverApp) discoverProjects(ctx context.Context, backend composeapi.Compose) ([]*types.Project, []projectLoadFailure, error) {
+// directory beneath the serve root. Only /ls requests display metadata, keyed
+// by project so duplicate names use the owning checkout's information.
+func (a *serverApp) discoverProjects(ctx context.Context, backend composeapi.Compose, display map[*types.Project]projectDisplay) ([]*types.Project, []projectLoadFailure, error) {
 	dirs, err := findComposeDirectories(newDiscoveryOptions(a.config))
 	if err != nil {
 		return nil, nil, err
@@ -1204,14 +1280,32 @@ func (a *serverApp) discoverProjects(ctx context.Context, backend composeapi.Com
 			Offline:           true,
 			ProjectOptionsFns: runtimeProjectLoadOptions(),
 		}
-		project, err := a.loadConfiguredProject(ctx, backend, options)
+		var explicitName bool
+		if display != nil {
+			// Read the effective environment (including .env) before Compose
+			// populates COMPOSE_PROJECT_NAME with its inferred value.
+			options = withLoadOptions(options, func(o *loader.Options) {
+				if o.Interpolate != nil {
+					name, _ := o.Interpolate.LookupValue("COMPOSE_PROJECT_NAME")
+					explicitName = name != ""
+				}
+			})
+		}
+		identified, identity, kind := a.withIdentity(options)
+		project, err := loadIdentifiedProject(ctx, backend, identified, identity)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, nil, ctxErr
 			}
-			identified, _ := a.withIdentity(options)
 			failures = append(failures, projectLoadFailure{dir: dir, name: failedProjectName(ctx, backend, identified), err: err})
 			continue
+		}
+		if display != nil {
+			info := projectDisplay{checkoutKind: kind}
+			if !explicitName {
+				info.group = groupFromComposeFiles(project.ComposeFiles)
+			}
+			display[project] = info
 		}
 		projects = append(projects, project)
 	}

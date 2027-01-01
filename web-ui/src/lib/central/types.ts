@@ -34,11 +34,15 @@ export type WatchScope = {
 export type ComposeProject = {
 	id: string;
 	name: string;
+	group?: string;
+	checkoutKind?: 'fork' | 'workspace';
+	containersOnly?: boolean;
 	path: string;
 	state: 'running' | 'restarting' | 'exited' | 'uncreated' | 'stopped' | 'paused';
 	statusLabel: string;
 	/** Why Compose could not load this project's configuration. */
 	configError?: string;
+	servicesError?: string;
 	containerCount: number;
 	watching: boolean;
 	watchingServices: string[];

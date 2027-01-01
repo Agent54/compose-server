@@ -763,10 +763,15 @@ type WatchScope struct {
 type Stack struct {
 	ID          string
 	Name        string
+	Group       string `json:"group,omitempty"` // Display group for projects with an interpolated name
 	Status      string
 	ConfigFiles string
 	Reason      string
 	Watching    bool `json:"watching,omitempty"`
+	// CheckoutKind is "fork" or "workspace" for secondary jj checkouts.
+	CheckoutKind string `json:"checkoutKind,omitempty"`
+	// ContainersOnly means the recorded files no longer describe this stack.
+	ContainersOnly bool `json:"containersOnly,omitempty"`
 	// WatchingServices lists the services covered by active watches
 	WatchingServices []string `json:"watchingServices,omitempty"`
 	// Watches lists each active watch scope (empty Services means whole-project watch)

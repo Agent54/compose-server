@@ -170,7 +170,7 @@ func TestBrokenComposeProjectKeepsContainersVisible(t *testing.T) {
 	client.EXPECT().ContainerList(gomock.Any(), gomock.Any()).Return(mobyclient.ContainerListResult{Items: []containertypes.Summary{web}}, nil)
 	client.EXPECT().ContainerInspect(gomock.Any(), web.ID, mobyclient.ContainerInspectOptions{}).Return(mobyclient.ContainerInspectResult{}, nil)
 
-	containers, err := app.psProject(t.Context(), "demo", path, nil, true, nil)
+	containers, err := app.psProject(t.Context(), "demo", psRequest{path: path, all: true})
 	assert.NilError(t, err)
 	assert.Equal(t, len(containers), 1)
 	assert.Equal(t, containers[0].Service, "web")

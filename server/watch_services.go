@@ -75,7 +75,7 @@ func (a *serverApp) upWatchedServices(ctx context.Context, backend composeapi.Co
 		return err
 	}
 	defer unlock()
-	err = a.upServices(ctx, backend, project, services, build, false)
+	err = a.upServices(ctx, backend, project, services, build)
 	if err == nil {
 		a.invalidateRouteCache()
 	}
@@ -84,26 +84,20 @@ func (a *serverApp) upWatchedServices(ctx context.Context, backend composeapi.Co
 
 // upServices brings single services up. Their dependencies are created and started
 // when needed but never replaced or scaled down, and nothing else in the project
-// is touched. When additive is true (e.g. gateway autostart), creation is further
-// constrained so no existing resource may be removed or recreated.
+// is touched.
 // Callers must hold the primary service and dependency locks.
-func (a *serverApp) upServices(ctx context.Context, backend composeapi.Compose, project *types.Project, services []string, build, additive bool) error {
+func (a *serverApp) upServices(ctx context.Context, backend composeapi.Compose, project *types.Project, services []string, build bool) error {
 	selected, err := project.WithSelectedServices(services)
 	if err != nil {
 		return err
-	}
-	recreate := composeapi.RecreateDiverged
-	if additive {
-		recreate = composeapi.RecreateNever
 	}
 	options := composeapi.UpOptions{
 		Create: composeapi.CreateOptions{
 			Services:      services,
 			IgnoreOrphans: true,
-			Recreate:      recreate,
+			Recreate:      composeapi.RecreateDiverged,
 			// Dependencies may be in use by another request or watch.
 			RecreateDependencies: composeapi.RecreateNever,
-			Additive:             additive,
 			Inherit:              true,
 		},
 		Start: composeapi.StartOptions{Project: selected, Services: services},

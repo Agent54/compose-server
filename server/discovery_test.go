@@ -81,7 +81,7 @@ services:
 `), 0o644))
 
 	app, backend := discoveryApp(t, root)
-	projects, failures, err := app.discoverProjects(t.Context(), backend)
+	projects, failures, err := app.discoverProjects(t.Context(), backend, nil)
 	assert.NilError(t, err)
 	assert.Equal(t, len(failures), 0)
 	assert.Equal(t, len(projects), 1)
@@ -101,7 +101,7 @@ func TestDiscoverProjectsReportsLoadFailures(t *testing.T) {
 	writeComposeFile(t, unparsable, "services: [\n")
 
 	app, backend := discoveryApp(t, root)
-	projects, failures, err := app.discoverProjects(t.Context(), backend)
+	projects, failures, err := app.discoverProjects(t.Context(), backend, nil)
 	assert.NilError(t, err)
 	assert.Equal(t, len(projects), 1)
 	assert.Equal(t, projects[0].Name, "ok")
@@ -154,7 +154,7 @@ services:
 	assert.Equal(t, project.DisabledServices["base"].Image, "shared-base")
 	assert.Assert(t, !slices.Contains(project.Profiles, "base"))
 
-	projects, failures, err := app.discoverProjects(t.Context(), backend)
+	projects, failures, err := app.discoverProjects(t.Context(), backend, nil)
 	assert.NilError(t, err)
 	assert.Equal(t, len(failures), 0)
 	assert.Equal(t, len(projects), 1)

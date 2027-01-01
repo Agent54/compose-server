@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -45,8 +46,7 @@ const (
 	// projectIDLabel records the checkout that created a container.
 	projectIDLabel = "dev.xe.project-id"
 	// projectIDEnv and projectSuffixEnv are available for interpolation in
-	// Compose files. The suffix is "-<id>" in a workspace and empty in the main
-	// checkout, so `name: shop${XE_PROJECT_SUFFIX--local}` keeps copies apart.
+	// Compose files. Linked workspaces and local forks get "-<id>".
 	projectIDEnv     = "XE_PROJECT_ID"
 	projectSuffixEnv = "XE_PROJECT_SUFFIX"
 )
@@ -59,19 +59,17 @@ type projectIdentity struct {
 	id string
 	// dir is the checkout root holding the .jj directory.
 	dir string
-	// workspace is set for additional jj workspaces of a repository.
-	workspace bool
 }
 
-func (i projectIdentity) suffix() string {
-	if i.id == "" || !i.workspace {
+func (i projectIdentity) suffix(kind string) string {
+	if kind == "" {
 		return ""
 	}
 	return "-" + i.id
 }
 
-func (i projectIdentity) env() []string {
-	return []string{projectIDEnv + "=" + i.id, projectSuffixEnv + "=" + i.suffix()}
+func (i projectIdentity) env(kind string) []string {
+	return []string{projectIDEnv + "=" + i.id, projectSuffixEnv + "=" + i.suffix(kind)}
 }
 
 func (i projectIdentity) file() string {
@@ -88,9 +86,6 @@ func (a *serverApp) identityForDir(dir string) projectIdentity {
 		return projectIdentity{}
 	}
 	identity := projectIdentity{dir: checkout}
-	if info, err := os.Lstat(filepath.Join(checkout, ".jj", "repo")); err == nil && info.Mode().IsRegular() {
-		identity.workspace = true
-	}
 	id, err := readOrCreateProjectID(identity.file())
 	if err != nil {
 		a.warnOnce("project ID of %s is unavailable (%v); its Compose projects run as plain Compose", checkout, err)
@@ -98,6 +93,60 @@ func (a *serverApp) identityForDir(dir string) projectIdentity {
 	}
 	identity.id = id
 	return identity
+}
+
+// A checkout's suffix must stay the same whether loaded alone or during /ls.
+// Linked workspaces share a repository. Local clones are identified by the
+// syntax of origin alone, since the source may be guest-only or gone.
+func (a *serverApp) checkoutKind(identity projectIdentity) string {
+	checkout := identity.dir
+	if checkout == "" {
+		return ""
+	}
+	repo := filepath.Join(checkout, ".jj", "repo")
+	if info, err := os.Lstat(repo); err == nil && info.Mode().IsRegular() {
+		return "workspace"
+	}
+	config := filepath.Join(checkout, ".git", "config")
+	if _, err := os.Stat(filepath.Join(repo, "store", "git")); err == nil {
+		config = filepath.Join(repo, "store", "git", "config")
+	}
+	if isLocalGitOrigin(gitOrigin(config)) {
+		return "fork"
+	}
+	return ""
+}
+
+func isLocalGitOrigin(origin string) bool {
+	if strings.HasPrefix(origin, "file://") {
+		u, err := url.Parse(origin)
+		return err == nil && (u.Host == "" || u.Host == "localhost") && u.Path != ""
+	}
+	// Git treats a colon before the first slash as a remote (including scp syntax).
+	first, _, _ := strings.Cut(origin, "/")
+	return origin != "" && (filepath.IsAbs(origin) || !strings.Contains(first, ":"))
+}
+
+// Read the origin written by Git or jj without spawning Git on every load
+// or following includes from a checkout's config.
+func gitOrigin(config string) string {
+	data, err := os.ReadFile(config)
+	if err != nil {
+		return ""
+	}
+	inOrigin := false
+	for line := range strings.Lines(string(data)) {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "[") {
+			inOrigin = line == `[remote "origin"]`
+		} else if inOrigin {
+			key, value, ok := strings.Cut(line, "=")
+			if ok && strings.EqualFold(strings.TrimSpace(key), "url") {
+				return strings.Trim(strings.TrimSpace(value), `"`)
+			}
+		}
+	}
+	return ""
 }
 
 func (a *serverApp) checkoutDir(dir string) (string, bool) {
@@ -193,10 +242,11 @@ func (a *serverApp) warnOnce(format string, args ...any) {
 
 // withIdentity makes the checkout identity available to the Compose files loaded
 // from options.WorkingDir.
-func (a *serverApp) withIdentity(options composeapi.ProjectLoadOptions) (composeapi.ProjectLoadOptions, projectIdentity) {
+func (a *serverApp) withIdentity(options composeapi.ProjectLoadOptions) (composeapi.ProjectLoadOptions, projectIdentity, string) {
 	identity := a.identityForDir(options.WorkingDir)
-	options.ProjectOptionsFns = append(slices.Clone(options.ProjectOptionsFns), composecli.WithEnv(identity.env()))
-	return options, identity
+	kind := a.checkoutKind(identity)
+	options.ProjectOptionsFns = append(slices.Clone(options.ProjectOptionsFns), composecli.WithEnv(identity.env(kind)))
+	return options, identity, kind
 }
 
 // labelProjectIdentity records the checkout on every container created from the
@@ -277,8 +327,8 @@ func (a *serverApp) containerDirOwnershipConflict(ctr containertypes.Summary, pr
 		}
 		return errdefs.Conflict(fmt.Errorf(
 			"project %q already belongs to another checkout: container %s was created from %s (project ID %s); "+
-				"give this copy its own name, e.g. `name: %s${%s--local}`, before starting it from %s",
-			projectName, containerDisplayName(ctr), source, owner, projectName, projectSuffixEnv, target,
+				"resolve the name conflict shown in /ls before starting it from %s",
+			projectName, containerDisplayName(ctr), source, owner, target,
 		))
 	}
 	if sameDir || source == "" || len(a.missingComposeFiles(ctr.Labels)) > 0 {
@@ -286,8 +336,8 @@ func (a *serverApp) containerDirOwnershipConflict(ctr containertypes.Summary, pr
 	}
 	return errdefs.Conflict(fmt.Errorf(
 		"project %q already belongs to another directory: container %s was created from %s, which still exists; "+
-			"give this copy its own name, e.g. `name: %s${%s--local}`, or remove the container before starting it from %s",
-		projectName, containerDisplayName(ctr), source, projectName, projectSuffixEnv, target,
+			"resolve the name conflict shown in /ls or remove the container before starting it from %s",
+		projectName, containerDisplayName(ctr), source, target,
 	))
 }
 

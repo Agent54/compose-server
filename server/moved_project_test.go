@@ -158,6 +158,68 @@ func TestUpAfterMoveUsesTheNewLocation(t *testing.T) {
 	}
 }
 
+func TestRenamedStackMatchesCanonicalPrimaryFile(t *testing.T) {
+	f := newMovedFixture(t)
+	f.app.config.guestStacksPath = "/stacks"
+	dir := filepath.Dir(f.oldPath)
+	writeComposeFile(t, dir, movedModel)
+	alias := filepath.Join(f.root, "alias")
+	assert.NilError(t, os.Symlink(dir, alias))
+	override := filepath.Join(dir, "compose.override.yaml")
+	project := &types.Project{Name: "renamed", ComposeFiles: []string{f.oldPath, override}}
+	existing := []composeapi.Stack{
+		{Name: "demo", ConfigFiles: "/stacks/alias/compose.yaml"},
+		{Name: "custom", ConfigFiles: filepath.Join(dir, "custom.yaml") + "," + override},
+	}
+	f.app.markRenamedStacks(existing, []*types.Project{project})
+	assert.Assert(t, existing[0].ContainersOnly)
+	assert.Assert(t, !existing[1].ContainersOnly)
+
+	project.ComposeFiles = []string{f.oldPath}
+	existing = []composeapi.Stack{{Name: "demo", ConfigFiles: f.oldPath + "," + override}}
+	f.app.markRenamedStacks(existing, []*types.Project{project})
+	assert.Assert(t, existing[0].ContainersOnly)
+}
+
+func TestProjectNameChangedAfterCreation(t *testing.T) {
+	f := newMovedFixture(t)
+	writeComposeFile(t, filepath.Dir(f.oldPath), "name: renamed\nservices:\n  api:\n    image: test-image\n")
+	f.backend.EXPECT().List(gomock.Any(), gomock.Any()).Return([]composeapi.Stack{
+		{ID: "demo", Name: "demo", ConfigFiles: f.oldPath, Status: "exited(2)"},
+	}, nil)
+	stacks, err := f.app.listStacks(t.Context(), composeapi.ListOptions{All: true})
+	assert.NilError(t, err)
+	assert.Equal(t, len(stacks), 2)
+	assert.Equal(t, stacks[0].Name, "demo")
+	assert.Equal(t, stacks[1].Name, "renamed")
+	assert.Assert(t, stacks[0].ContainersOnly)
+	assert.Assert(t, strings.Contains(stacks[0].Reason, "renamed"))
+	assert.Assert(t, !stacks[1].ContainersOnly)
+
+	existing := []composeapi.ContainerSummary{{Service: "web"}, {Service: "db"}}
+	f.backend.EXPECT().Ps(gomock.Any(), "demo", composeapi.PsOptions{All: true}).Return(existing, nil).Times(2)
+	rows, err := f.app.psProject(t.Context(), "demo", psRequest{containersOnly: true, all: true})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, rows, existing)
+	rows, err = f.app.psProject(t.Context(), "demo", psRequest{path: stacks[0].ConfigFiles, all: true})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, rows, existing)
+
+	f.backend.EXPECT().Ps(gomock.Any(), "renamed", gomock.Any()).Return(nil, nil)
+	rows, err = f.app.psProject(t.Context(), "renamed", psRequest{path: stacks[1].ConfigFiles, all: true})
+	assert.NilError(t, err)
+	assert.Equal(t, len(rows), 1)
+	assert.Equal(t, rows[0].Service, "api")
+
+	f.backend.EXPECT().Stop(gomock.Any(), "demo", composeapi.StopOptions{}).Return(nil)
+	_, err = f.app.stopProject(t.Context(), "demo", projectActionRequest{Path: f.oldPath})
+	assert.NilError(t, err)
+	_, err = f.app.upProject(t.Context(), upRequest{Project: "demo", Path: f.oldPath})
+	assert.Assert(t, errdefs.IsInvalidParameter(err), "%v", err)
+	_, err = f.app.psProject(t.Context(), "unknown", psRequest{path: f.oldPath, all: true})
+	assert.Assert(t, errdefs.IsInvalidParameter(err), "%v", err)
+}
+
 // A folder without `name:` is named after itself, as in plain Compose: renaming
 // it starts a new project and the old containers are not adopted.
 func TestRenamedNamelessFolderIsANewProject(t *testing.T) {

@@ -3,6 +3,7 @@
 	import { eq } from '@tanstack/db';
 	import { useLiveQuery } from '@tanstack/svelte-db';
 	import { onMount, tick } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 
 	import Icon from '$lib/components/Icon.svelte';
 	import MiddleEllipsis from '$lib/components/MiddleEllipsis.svelte';
@@ -10,6 +11,7 @@
 	import ShellLink from '$lib/components/ShellLink.svelte';
 	import ResourceMonitor from '$lib/components/ResourceMonitor.svelte';
 	import { keepOutputPinned } from '$lib/central/log-scroll';
+	import { projectSections } from '$lib/central/project-groups';
 	import { containerShellTarget, shellActionLabel } from '$lib/shell/launch';
 	import {
 		buildTitle,
@@ -95,6 +97,7 @@
 		removeServices,
 		resolveBuildStreamUrl,
 		reloadProjectServices,
+		restartServices,
 		selectContainer,
 		selectProject,
 		settingsCollection,
@@ -111,6 +114,7 @@
 		stopServices,
 		startContainer,
 		startProject,
+		startServices,
 		uiStateCollection,
 		unpauseServices,
 		updateUiState
@@ -325,18 +329,9 @@
 		return entries.sort((left, right) => compareProjects(left, right, uiState?.sortBy ?? 'status'));
 	});
 
-	const visibleProjects = $derived.by(() => {
-		const filter = uiState?.filter.trim().toLowerCase() ?? '';
-
-		if (!filter) {
-			return projects;
-		}
-
-		return projects.filter(
-			(project) =>
-				project.name.toLowerCase().includes(filter) || project.path.toLowerCase().includes(filter)
-		);
-	});
+	const collapsedGroups = new SvelteSet<string>();
+	const sections = $derived(projectSections(projects, uiState?.filter, collapsedGroups));
+	const visibleProjects = $derived(sections.flatMap(({ rows }) => rows.map(({ project }) => project)));
 
 	const selectedProject = $derived.by(
 		() => visibleProjects.find((project) => project.id === selectedProjectId) ?? visibleProjects[0]
@@ -2692,6 +2687,8 @@
 
 	function projectRowStatusLabel(project: ComposeProject) {
 		if (latestBuildFailure(builds, project)) return 'Build failed';
+		if (project.servicesError) return 'Services unavailable';
+		if (project.containersOnly) return 'Containers only';
 		if (project.configError) return 'Config error';
 		const matches = [...project.statusLabel.matchAll(/([a-z-]+)(?:\((\d+)\))?/gi)];
 
@@ -2707,6 +2704,7 @@
 		if (
 			projectPendingStatusLabel(project) ||
 			latestBuildFailure(builds, project) ||
+			project.servicesError ||
 			project.configError
 		) {
 			return true;
@@ -2727,9 +2725,12 @@
 		);
 	}
 
+	const checkoutLabels = { fork: 'Local fork', workspace: 'Linked jj workspace' };
+
 	function projectRowTooltipText(project: ComposeProject) {
-		const configError = project.configError?.split('\n')[0];
-		return `${project.name}\n${projectDisplayStatusLabel(project)}${configError ? `\n${configError}` : ''}`;
+		const detail = (project.servicesError || project.configError)?.split('\n')[0];
+		const checkout = project.checkoutKind && checkoutLabels[project.checkoutKind];
+		return [project.name, checkout, projectDisplayStatusLabel(project), detail].filter(Boolean).join('\n');
 	}
 
 	function projectIconTone(project: ComposeProject) {
@@ -2744,7 +2745,7 @@
 				: 'project-icon-neutral';
 		}
 		if (latestBuildFailure(builds, project)) return 'project-icon-exited';
-		if (project.configError) {
+		if (project.configError || project.servicesError) {
 			return projectConfigBroken(project) ? 'project-icon-exited' : 'project-icon-warning';
 		}
 		const aggregateState = projectAggregateState(project);
@@ -2888,7 +2889,6 @@
 	}
 
 	function reportActionError(project: ComposeProject, title: string, message: string) {
-		setConnectionState('error', message);
 		appendLog(project.id, 'error', message);
 		showToast('error', title, message);
 	}
@@ -2926,6 +2926,14 @@
 		return service.state === expected;
 	}
 
+	async function reloadAfterAction(projectId: string) {
+		invalidateProjectServices(projectId);
+		await reloadProjectServices([projectId]);
+		serviceQueryEpoch += 1;
+		const error = projectsCollection.state.get(projectId)?.servicesError;
+		if (error) throw new Error(error);
+	}
+
 	async function settleProjectServices(
 		projectId: string,
 		expected: 'running' | 'stopped',
@@ -2933,9 +2941,7 @@
 		serviceId?: string
 	) {
 		for (let attempt = 0; attempt < ACTION_SETTLE_ATTEMPTS; attempt += 1) {
-			invalidateProjectServices(projectId);
-			await reloadProjectServices([projectId]);
-			serviceQueryEpoch += 1;
+			await reloadAfterAction(projectId);
 
 			const services = projectServiceSnapshot(projectId, serviceNames, serviceId);
 
@@ -2968,26 +2974,31 @@
 		try {
 			await checkHealth(uiState);
 			const result = await refreshProjectsFromServer(uiState);
-			hydrateProjects(result.projects, result.services);
-			syncWatchStreams(result.projects);
-			invalidateProjectServices();
-
-			const serviceProjectIds = [
-				...new Set([...expandedProjectIdList, selectedProjectId].filter(Boolean))
-			];
-
-			if (serviceProjectIds.length) {
-				await reloadProjectServices(serviceProjectIds);
-				serviceQueryEpoch += 1;
+			const nextSections = projectSections(result.projects, uiState.filter, collapsedGroups);
+			const foreground = new Set<string>();
+			if (selectedProjectId) foreground.add(selectedProjectId);
+			for (const section of nextSections) {
+				if (!section.expanded) continue;
+				for (const { project } of section.rows) {
+					if (expandedProjectIds.has(project.id)) foreground.add(project.id);
+				}
 			}
-
 			const extraRunningProjectIds = result.projects
 				.filter((project) => {
-					if (serviceProjectIds.includes(project.id)) return false;
+					if (foreground.has(project.id)) return false;
 					const aggregate = projectAggregateState(project);
 					return aggregate === 'running' || aggregate === 'mixed';
 				})
 				.map((project) => project.id);
+
+			hydrateProjects(result.projects, result.services, new Set([...foreground, ...extraRunningProjectIds]));
+			syncWatchStreams(result.projects);
+			invalidateProjectServices();
+
+			if (foreground.size) {
+				await reloadProjectServices([...foreground]);
+				serviceQueryEpoch += 1;
+			}
 
 			if (extraRunningProjectIds.length) {
 				void reloadProjectServices(extraRunningProjectIds)
@@ -3032,9 +3043,7 @@
 				options.serviceId
 			);
 		} else {
-			invalidateProjectServices(project.id);
-			await reloadProjectServices([project.id]);
-			serviceQueryEpoch += 1;
+			await reloadAfterAction(project.id);
 		}
 
 		await refreshBuildState();
@@ -3158,6 +3167,10 @@
 					}
 				);
 				setConnectionState('connected', `Started ${service.serviceName}.`);
+			} else if (project.containersOnly) {
+				await startServices(uiState, project);
+				await syncAfterAction(project, `Started existing containers in ${project.name}.`, { settleState: 'running' });
+				setConnectionState('connected', `Started ${project.name}.`);
 			} else {
 				await startProjectAndAwaitBuild(project, actionPath, isProjectWatchActive(project));
 				await syncAfterAction(project, `Started ${project.name} via /up --build.`, {
@@ -3267,8 +3280,15 @@
 				throw new Error(`No compose file path available for ${targetName}.`);
 			}
 
-			await startProjectAndAwaitBuild(project, actionPath, keepWatching, service);
-			await syncAfterAction(project, `Recreated ${targetName} via /up ${keepWatching ? '--watch ' : ''}--build.`, {
+			if (project.containersOnly) {
+				await restartServices(uiState, project, serviceNames);
+			} else {
+				await startProjectAndAwaitBuild(project, actionPath, keepWatching, service);
+			}
+			const message = project.containersOnly
+				? `Restarted existing containers in ${targetName}.`
+				: `Recreated ${targetName} via /up ${keepWatching ? '--watch ' : ''}--build.`;
+			await syncAfterAction(project, message, {
 				serviceNames,
 				serviceId: service?.id,
 				settleState: 'running'
@@ -3458,6 +3478,11 @@
 		setProjectExpanded(projectId, !expandedProjectIds.has(projectId));
 	}
 
+	function toggleGroup(name: string) {
+		contextMenu = null;
+		if (!collapsedGroups.delete(name)) collapsedGroups.add(name);
+	}
+
 	function closeContextMenu() {
 		contextMenu = null;
 	}
@@ -3501,10 +3526,12 @@
 			});
 		}
 
-		items.push({
-			label: actions.watch.kind === 'start' ? 'Start watching' : actions.watch.label,
-			action: () => void handleWatchingToggle(project)
-		});
+		if (actions.watch.kind !== 'blocked') {
+			items.push({
+				label: actions.watch.kind === 'start' ? 'Start watching' : actions.watch.label,
+				action: () => void handleWatchingToggle(project)
+			});
+		}
 
 		if (actions.startWithoutRebuild.kind === 'enabled') {
 			items.push({
@@ -3707,11 +3734,11 @@
 		</div>
 		<div class="tree" role="tree" aria-label="Compose projects">
 			{#if visibleProjects.length}
-				{#each visibleProjects as project (project.id)}
+				{#snippet projectRow(project: ComposeProject, relativePath: string, grouped: boolean)}
 					{@const firstRunningService = projectFirstRunningService(project)}
 					{@const projectActions = actionsFor(project)}
 					{@const projectWatch = projectActions.watch}
-					<div class="project-group">
+					<div class="project-group" class:grouped>
 						<div
 							class:selected={selectedProject?.id === project.id && !selectedContainerId}
 							class="project-row"
@@ -3741,22 +3768,32 @@
 									handleProjectSelect(project.id);
 								}}
 							>
-								<span class="project-copy">
-									<span class="project-name">
-										<Icon
-											name={projectStartButtonSpinning(project)
-												? 'refresh'
-												: latestBuildFailure(builds, project) || project.configError
-													? 'warning'
-													: 'container'}
-											size={14}
-											class={projectIconTone(project)}
-											spinning={projectStartButtonSpinning(project)}
-										/>
-										<span class="project-name-text">{project.name}</span>
+								<span class="project-label">
+									<span class="project-copy">
+										<span class="project-name">
+											<Icon
+												name={projectStartButtonSpinning(project)
+													? 'refresh'
+													: latestBuildFailure(builds, project) || project.configError || project.servicesError
+														? 'warning'
+														: 'container'}
+												size={14}
+												class={projectIconTone(project)}
+												spinning={projectStartButtonSpinning(project)}
+											/>
+											{#if project.checkoutKind}
+												<span class="checkout-kind" role="img" aria-label={checkoutLabels[project.checkoutKind]}>
+													<Icon name={project.checkoutKind} size={13} />
+												</span>
+											{/if}
+											<span class="project-name-text">{project.name}</span>
+										</span>
+										{#if shouldShowProjectRowStatus(project)}
+											<span class="project-status">{projectPendingStatusLabel(project) || projectRowStatusLabel(project)}</span>
+										{/if}
 									</span>
-									{#if shouldShowProjectRowStatus(project)}
-										<span class="project-status">{projectPendingStatusLabel(project) || projectRowStatusLabel(project)}</span>
+									{#if relativePath}
+										<span class="project-location" title={relativePath}>{relativePath}</span>
 									{/if}
 								</span>
 								<span class="project-meta">
@@ -3882,7 +3919,7 @@
 											if (!isPrimaryMouse(event)) return;
 											handleWatchingToggle(project);
 										}}
-										disabled={actionPending(project)}
+										disabled={projectWatch.kind === 'blocked' || actionPending(project)}
 									>
 										<Icon
 											name={actionActive('watching', project)
@@ -3916,6 +3953,33 @@
 							/>
 						{/if}
 					</div>
+				{/snippet}
+				{#each sections as section (section.name ? `group:${section.name}` : section.rows[0].project.id)}
+					{@const name = section.name}
+					{@const expanded = section.expanded}
+					{#if name}
+						<button
+							class="group-heading"
+							type="button"
+							disabled={hasFilter}
+							aria-expanded={expanded}
+							onmousedown={(event) => {
+								if (isPrimaryMouse(event)) toggleGroup(name);
+							}}
+							onclick={(event) => {
+								if (event.detail === 0) toggleGroup(name);
+							}}
+						>
+							<Icon name="chevron" size={13} rotated={expanded} />
+							<span class="project-name-text">{name}</span>
+							<span class="group-count">{section.rows.length}</span>
+						</button>
+					{/if}
+					{#if expanded}
+						{#each section.rows as row (row.project.id)}
+							{@render projectRow(row.project, row.path, Boolean(name))}
+						{/each}
+					{/if}
 				{/each}
 			{:else}
 				<div class="sidebar-empty">No Compose projects available.</div>
@@ -4046,7 +4110,7 @@
 							type="button"
 							aria-label={selectedProjectWatch.label}
 							onclick={() => void handleWatchingToggle(selectedProject)}
-							disabled={actionPending(selectedProject)}
+							disabled={selectedProjectWatch.kind === 'blocked' || actionPending(selectedProject)}
 						>
 							<Icon
 								name={actionActive('watching', selectedProject)
@@ -4100,36 +4164,42 @@
 					</div>
 				</div>
 
+				{#if selectedProject?.servicesError}
+					<div class="project-config-error" role="alert">
+						<strong>Services unavailable</strong>
+						<pre>{selectedProject.servicesError}</pre>
+					</div>
+				{/if}
+
 				{#if selectedProject?.configError}
 					<div class="project-config-error" role="alert">
-						<strong>Compose configuration failed to load</strong>
+						<strong>{selectedProject.containersOnly ? 'Existing containers only' : 'Compose configuration failed to load'}</strong>
 						<pre>{selectedProject.configError}</pre>
 					</div>
 				{/if}
 
-				{#if selectedProject && composeFilePaths(selectedProject).length}
+				{#if selectedProject && !selectedProject.containersOnly && composeFilePaths(selectedProject).length}
 					<div class="config-list">
 						{#each composeFilePaths(selectedProject) as filePath (`${selectedProject.id}:${filePath}`)}
 							{@const panel = composePanelState(selectedProject.id, filePath)}
 							<div class="config-item">
-								<button
-									class="config-button"
-									type="button"
-									aria-pressed={panel.open}
-									onmousedown={(event) => {
-										if (!isPrimaryMouse(event)) return;
-										void toggleComposeConfig(selectedProject, filePath);
-									}}
-								>
-									<span class="config-copy">
-										<span class="row-title single-line-title">
-											<span class="config-chevron">
-												<Icon name="chevron" size={12} rotated={panel.open} />
-											</span>
-											<MiddleEllipsis text={filePath} />
+								<div class="config-path-row">
+									<button
+										class="config-button"
+										type="button"
+										aria-label={`Toggle configuration for ${filePath}`}
+										aria-expanded={panel.open}
+										onmousedown={(event) => {
+											if (!isPrimaryMouse(event)) return;
+											void toggleComposeConfig(selectedProject, filePath);
+										}}
+									>
+										<span class="config-chevron">
+											<Icon name="chevron" size={12} rotated={panel.open} />
 										</span>
-									</span>
-								</button>
+									</button>
+									<span class="config-path">{filePath}</span>
+								</div>
 
 								{#if panel.open}
 									<div class="config-output">
@@ -4960,6 +5030,56 @@
 		margin-top: 0.1rem;
 	}
 
+	.group-heading {
+		display: grid;
+		cursor: pointer;
+		grid-template-columns: 1.8rem minmax(0, 1fr) auto;
+		align-items: center;
+		width: 100%;
+		padding: 0.4rem 0.58rem 0.4rem 0;
+		border-radius: 0.5rem;
+		color: var(--app-text);
+		font-size: 0.82rem;
+		font-weight: 600;
+		text-align: left;
+	}
+
+	.group-heading :global(svg) {
+		justify-self: center;
+	}
+
+	.group-heading:disabled {
+		cursor: default;
+	}
+
+	.group-heading:enabled:hover {
+		background: var(--app-control-hover);
+	}
+
+	.group-count,
+	.project-location {
+		font-size: 0.72rem;
+		font-weight: 400;
+		color: var(--app-text-muted);
+	}
+
+	.project-group.grouped {
+		margin-left: 0.85rem;
+		border-left: 1px solid var(--app-border);
+	}
+
+	.project-label {
+		min-width: 0;
+	}
+
+	.project-location {
+		display: block;
+		margin: 0.12rem 0 0 1.36rem;
+		overflow: hidden;
+		white-space: nowrap;
+		text-overflow: ellipsis;
+	}
+
 	.project-row {
 		position: relative;
 		display: grid;
@@ -5024,6 +5144,12 @@
 		min-width: 0;
 		overflow: hidden;
 		text-overflow: ellipsis;
+	}
+
+	.checkout-kind {
+		display: inline-flex;
+		flex: none;
+		color: var(--app-text-muted);
 	}
 
 	.project-status {
@@ -5755,7 +5881,35 @@
 		color: #e8a09e;
 	}
 
-	.config-button,
+	.config-path-row {
+		position: relative;
+		display: flex;
+		align-items: center;
+		padding: 0.5rem 0.65rem 0.5rem 2rem;
+		border-radius: 0.65rem;
+		background: var(--app-surface-raised);
+	}
+
+	.config-button {
+		position: absolute;
+		inset: 0;
+		cursor: pointer;
+		display: flex;
+		align-items: center;
+		padding-left: 0.65rem;
+		border-radius: inherit;
+		color: inherit;
+	}
+
+	.config-path {
+		position: relative;
+		overflow-wrap: anywhere;
+		font-weight: 600;
+		cursor: text;
+		-webkit-user-select: text;
+		user-select: text;
+	}
+
 	.build-button {
 		display: flex;
 		width: 100%;
@@ -5777,7 +5931,6 @@
 		background: var(--app-surface-hover);
 	}
 
-	.config-copy,
 	.build-copy {
 		display: flex;
 		flex: 1 1 auto;
@@ -5786,7 +5939,6 @@
 		gap: 0.18rem;
 	}
 
-	.config-copy .row-title,
 	.build-copy .row-title {
 		align-items: center;
 	}

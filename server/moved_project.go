@@ -284,6 +284,8 @@ func (a *serverApp) markMovedStacks(existing, discovered []composeapi.Stack) {
 		// to address the stack.
 		if len(present) > 0 {
 			existing[i].ConfigFiles = strings.Join(present, ",")
+		} else {
+			existing[i].ContainersOnly = true
 		}
 		existing[i].MissingConfigFiles = missing
 		existing[i].Reason = newMovedProject(missing).Message

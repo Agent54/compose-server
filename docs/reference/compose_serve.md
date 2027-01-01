@@ -44,14 +44,22 @@ with a warning.
 
 Two variables are available for interpolation in Compose files:
 
-| Variable            | Main checkout | Additional jj workspace | Outside a checkout | `docker compose` CLI |
+| Variable            | Main checkout | Workspace or local fork | Outside a checkout | `docker compose` CLI |
 |:--------------------|:--------------|:------------------------|:-------------------|:---------------------|
 | `XE_PROJECT_ID`     | `9d3e07aa`    | `4f2a91c7`              | empty              | unset                |
 | `XE_PROJECT_SUFFIX` | empty         | `-4f2a91c7`             | empty              | unset                |
 
-Copies of a repository run side by side when the file names the project
-`name: shop${XE_PROJECT_SUFFIX--local}`: `shop` in the main checkout,
-`shop-4f2a91c7` in a workspace, and `shop-local` when the CLI is run by hand.
+Use the same expression in every copy of the Compose file.
+With `name: shop${XE_PROJECT_SUFFIX--local}`, only the main checkout keeps
+`shop`. Linked workspaces and local forks each get a name like `shop-4f2a91c7`.
+A local fork has a Git `origin` that is a filesystem path or local `file://`
+URL. The source can be a bare repository or a checkout anywhere, including
+inside the VM. Moving or deleting the source leaves the suffix unchanged.
+Changing the origin from local to remote clears the suffix.
+
+If several checkouts are peers, for example two clones of the same remote,
+use `name: shop-${XE_PROJECT_ID:-local}` everywhere, including workspaces.
+Both examples produce `shop-local` when the CLI is run by hand.
 Explicit `container_name` and volume or network names should include
 `${COMPOSE_PROJECT_NAME}`.
 
@@ -68,6 +76,12 @@ own names. A directory that only shares the name cannot stop or remove the
 owner's containers by its path either; the owner's path and the project name
 alone still reach them.
 
+The optional `group` field in `/ls` is a display hint derived from an
+interpolated name. When a name changes, existing containers retain the old
+name. The old row has `containersOnly: true`. Use
+`/ps/{project}?containersOnly=true` to list its containers directly.
+Use the new project for builds and watches.
+
 When a project's Compose files no longer exist anywhere, `/ls` reports them as
 `MissingConfigFiles`. `stop`, `down`, `rm`, `ps`, `logs` and starting the
 existing containers keep working by project name; `up --build` and `watch`
@@ -81,8 +95,10 @@ application routing and autostart on a listener separate from the Compose API.
 Requests addressed to `<service>[_<project>][_<n>][.<port>].localhost` (or
 `<service>[--p<port>|--n<name>].app.localhost`) resolve to the matching service
 and first TCP port in Compose file order (including `expose` entries without a
-host binding). Stopped or uncreated services are started on demand and return a
-`503` starting page until ready. Pass `--relay-socket` to tunnel container
+host binding). Stopped containers are started on demand and return a `503`
+starting page until ready. Uncreated services return `503` until explicitly
+created via `up`, `watch`, or **Start** in the Web UI. The CLI `start`
+command only starts existing containers. Pass `--relay-socket` to tunnel container
 connections through `compose-relay` inside a VM; when omitted, container IPs
 are dialed directly.
 

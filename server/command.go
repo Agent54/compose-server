@@ -302,6 +302,8 @@ func mergeStacks(existing []composeapi.Stack, discovered []composeapi.Stack) []c
 			// unrelated directories.
 			if stack.Status != "error" && stack.ConfigFiles != "" && !hasDiscoveredConfig[stack.Name] {
 				merged[index].ConfigFiles = stack.ConfigFiles
+				merged[index].Group = stack.Group
+				merged[index].CheckoutKind = stack.CheckoutKind
 				hasDiscoveredConfig[stack.Name] = true
 			}
 			if stack.Reason != "" {

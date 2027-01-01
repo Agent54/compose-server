@@ -12,6 +12,9 @@ import type {
 type ListedProject = {
 	ID?: string;
 	Name?: string;
+	group?: string;
+	checkoutKind?: ComposeProject['checkoutKind'];
+	containersOnly?: boolean;
 	Status?: string;
 	ConfigFiles?: string;
 	Reason?: string;
@@ -325,6 +328,9 @@ function toProject(raw: ListedProject): ComposeProject {
 	return {
 		id,
 		name,
+		group: raw.group,
+		checkoutKind: raw.checkoutKind,
+		containersOnly: raw.containersOnly === true,
 		path: String(raw.ConfigFiles ?? '').trim(),
 		state:
 			normalizedState === 'running' ||
@@ -747,15 +753,9 @@ function toProcessSnapshot(
 }
 
 export async function refreshProjectsFromServer(ui: UiState): Promise<RefreshResult> {
-	const params = new URLSearchParams();
-	params.set('all', 'true');
-
-	if (ui.filter.trim()) {
-		params.append('filter', `name=${ui.filter.trim()}`);
-	}
-
+	// Search locally so path and group matches survive a background refresh.
 	const payload = await readSnapshot(
-		`${joinUrl(ui.serverUrl, ui.apiVersion, '/ls')}?${params.toString()}`,
+		`${joinUrl(ui.serverUrl, ui.apiVersion, '/ls')}?all=true`,
 		'Listing projects',
 		(response) => response.json() as Promise<unknown>
 	);
@@ -840,6 +840,16 @@ export async function startServices(
 	await postProjectAction(ui, project.path, 'start', project.id, {
 		...(services?.length ? { services } : {}),
 		wait: false
+	});
+}
+
+export async function restartServices(
+	ui: UiState,
+	project: Pick<ComposeProject, 'id' | 'path'>,
+	services?: string[]
+) {
+	await postProjectAction(ui, project.path, 'restart', project.id, {
+		...(services?.length ? { services } : {})
 	});
 }
 
@@ -929,11 +939,12 @@ export async function unpauseServices(
 
 export async function loadProjectServices(
 	ui: UiState,
-	project: Pick<ComposeProject, 'id' | 'path'>
+	project: Pick<ComposeProject, 'id' | 'path' | 'containersOnly'>
 ): Promise<ComposeService[]> {
 	const params = new URLSearchParams();
 	params.set('all', 'true');
-	params.set('path', project.path);
+	if (project.containersOnly) params.set('containersOnly', 'true');
+	else params.set('path', project.path);
 	const payload = await readSnapshot(
 		`${joinUrl(ui.serverUrl, ui.apiVersion, `/ps/${project.id}`)}?${params.toString()}`,
 		`Loading /ps for ${project.id}`,
@@ -946,6 +957,28 @@ export async function loadProjectServices(
 				.map((service) => [service.id, service] as const)
 		).values()
 	];
+}
+
+// Only a successful /ps can establish that a project has no containers.
+export async function loadServiceSnapshots(
+	ui: UiState,
+	projects: Pick<ComposeProject, 'id' | 'path' | 'containersOnly'>[]
+) {
+	return Promise.all(
+		projects.map(async (project) => {
+			const source = { projectId: project.id, path: project.path, containersOnly: project.containersOnly };
+			try {
+				const services = await loadProjectServices(ui, project);
+				return { ...source, services, error: undefined };
+			} catch (error) {
+				return {
+					...source,
+					services: undefined,
+					error: error instanceof Error ? error.message : String(error)
+				};
+			}
+		})
+	);
 }
 
 export async function loadBuilds(ui: UiState): Promise<ComposeBuild[]> {

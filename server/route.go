@@ -244,7 +244,7 @@ func (a *serverApp) buildRouteSnapshot(ctx context.Context) (*routeSnapshot, err
 	if err != nil {
 		return nil, err
 	}
-	projects, _, err := a.discoverProjects(ctx, backend)
+	projects, _, err := a.discoverProjects(ctx, backend, nil)
 	if err != nil {
 		return nil, err
 	}

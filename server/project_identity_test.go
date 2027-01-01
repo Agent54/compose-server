@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -66,6 +67,41 @@ func jjCheckout(t *testing.T, dir string, workspace bool) {
 	assert.NilError(t, os.MkdirAll(repo, 0o755))
 }
 
+func writeGitOrigin(t *testing.T, gitDir, origin string) {
+	t.Helper()
+	assert.NilError(t, os.MkdirAll(gitDir, 0o755))
+	config := fmt.Sprintf("[remote \"upstream\"]\n\turl = ../other\n[remote \"origin\"]\n\turl = %s\n", origin)
+	assert.NilError(t, os.WriteFile(filepath.Join(gitDir, "config"), []byte(config), 0o644))
+}
+
+func TestLocalForkSuffixTracksOrigin(t *testing.T) {
+	f := newMovedFixture(t)
+	main, fork := filepath.Join(t.TempDir(), "main repo"), filepath.Join(f.root, "fork")
+	f.app.config.guestStacksPath = "/stacks"
+	jjCheckout(t, fork, false)
+	gitDir := filepath.Join(fork, ".jj", "repo", "store", "git")
+	identity := f.app.identityForDir(fork)
+	id := identity.id
+	for _, tc := range []struct{ origin, suffix string }{
+		{filepath.Join(main, ".git"), "-" + id},
+		{(&url.URL{Scheme: "file", Path: filepath.ToSlash(main)}).String(), "-" + id},
+		{"../main repo", "-" + id},
+		{fork, "-" + id},
+		{"/storage/workspaces/main", "-" + id},
+		{"/repos/shop.git", "-" + id},
+		{"./local:repo", "-" + id},
+		{"file://localhost/repos/shop.git", "-" + id},
+		{"file://other-host/repos/shop.git", ""},
+		{"", ""},
+		{"ssh://git@example.org/org/shop.git", ""},
+		{"git@example.org:org/shop.git", ""},
+		{"https://example.org/org/shop.git", ""},
+	} {
+		writeGitOrigin(t, gitDir, tc.origin)
+		assert.Equal(t, identity.suffix(f.app.checkoutKind(identity)), tc.suffix, tc.origin)
+	}
+}
+
 func TestProjectIdentityComesFromTheNearestCheckoutBelowTheRoot(t *testing.T) {
 	root := t.TempDir()
 	main := filepath.Join(root, "shop")
@@ -85,8 +121,8 @@ func TestProjectIdentityComesFromTheNearestCheckoutBelowTheRoot(t *testing.T) {
 	mainIdentity := app.identityForDir(filepath.Join(main, "docker"))
 	assert.Assert(t, validProjectID.MatchString(mainIdentity.id), mainIdentity.id)
 	assert.Equal(t, mainIdentity.dir, canonicalPath(main))
-	assert.Equal(t, mainIdentity.suffix(), "")
-	assert.DeepEqual(t, mainIdentity.env(), []string{"XE_PROJECT_ID=" + mainIdentity.id, "XE_PROJECT_SUFFIX="})
+	assert.Equal(t, app.checkoutKind(mainIdentity), "")
+	assert.DeepEqual(t, mainIdentity.env(app.checkoutKind(mainIdentity)), []string{"XE_PROJECT_ID=" + mainIdentity.id, "XE_PROJECT_SUFFIX="})
 	// The ID is created once, directly in .jj and never in the shared .jj/repo.
 	content, err := os.ReadFile(filepath.Join(main, ".jj", "xe-project-id"))
 	assert.NilError(t, err)
@@ -97,7 +133,8 @@ func TestProjectIdentityComesFromTheNearestCheckoutBelowTheRoot(t *testing.T) {
 
 	workspaceIdentity := app.identityForDir(filepath.Join(workspace, "docker"))
 	assert.Assert(t, workspaceIdentity.id != "" && workspaceIdentity.id != mainIdentity.id)
-	assert.Equal(t, workspaceIdentity.suffix(), "-"+workspaceIdentity.id)
+	assert.Equal(t, app.checkoutKind(workspaceIdentity), "workspace")
+	assert.Equal(t, workspaceIdentity.suffix(app.checkoutKind(workspaceIdentity)), "-"+workspaceIdentity.id)
 
 	// Outside a checkout, and in the serve root itself, projects are plain Compose.
 	assert.Equal(t, len(warnings), 0)
@@ -267,6 +304,7 @@ func TestListShowsDuplicateProjectNamesOnce(t *testing.T) {
 	f := newMovedFixture(t)
 	first, second := filepath.Join(f.root, "a"), filepath.Join(f.root, "b")
 	for _, dir := range []string{first, second} {
+		jjCheckout(t, dir, false)
 		writeComposeFile(t, dir, movedModel)
 	}
 	// The directory that created the containers is the one listed.
@@ -278,7 +316,54 @@ func TestListShowsDuplicateProjectNamesOnce(t *testing.T) {
 	assert.Equal(t, len(stacks), 1)
 	assert.Equal(t, stacks[0].ConfigFiles, filepath.Join(second, "compose.yaml"))
 	assert.Assert(t, strings.Contains(stacks[0].Reason, first) && strings.Contains(stacks[0].Reason, second), stacks[0].Reason)
-	assert.Assert(t, strings.Contains(stacks[0].Reason, "name: demo${XE_PROJECT_SUFFIX--local}"), stacks[0].Reason)
+	assert.Assert(t, strings.Contains(stacks[0].Reason, "name: demo-${XE_PROJECT_ID:-local}"), stacks[0].Reason)
+}
+
+func TestSharedNameRecommendation(t *testing.T) {
+	for _, tc := range []struct {
+		name, origin, expression string
+		keepMain                 bool
+	}{
+		{"local fork", "../main", "demo${XE_PROJECT_SUFFIX--local}", true},
+		{"peer clones", "https://example.org/org/shop.git", "demo-${XE_PROJECT_ID:-local}", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMovedFixture(t)
+			main, fork, workspace := filepath.Join(f.root, "main"), filepath.Join(f.root, "fork"), filepath.Join(f.root, "workspace")
+			dirs := []string{main, fork, workspace}
+			for _, dir := range dirs {
+				jjCheckout(t, dir, dir == workspace)
+				writeComposeFile(t, dir, movedModel)
+			}
+			writeGitOrigin(t, filepath.Join(main, ".git"), "https://example.org/org/shop.git")
+			writeGitOrigin(t, filepath.Join(fork, ".git"), tc.origin)
+			f.backend.EXPECT().List(gomock.Any(), gomock.Any()).Return(nil, nil).Times(2)
+			stacks, err := f.app.listStacks(t.Context(), composeapi.ListOptions{})
+			assert.NilError(t, err)
+			assert.Equal(t, len(stacks), 1)
+			want := "name: " + tc.expression
+			assert.Assert(t, strings.Contains(stacks[0].Reason, want), stacks[0].Reason)
+			_, err = f.app.findProjectByName(t.Context(), f.backend, "demo")
+			assert.ErrorContains(t, err, want)
+
+			// Apply exactly the same edit to every copy, as a merge would.
+			for _, dir := range dirs {
+				writeComposeFile(t, dir, strings.Replace(movedModel, "name: demo", want, 1))
+			}
+			stacks, err = f.app.listStacks(t.Context(), composeapi.ListOptions{})
+			assert.NilError(t, err)
+			assert.Equal(t, len(stacks), len(dirs))
+			for _, dir := range dirs {
+				name := "demo-" + f.app.identityForDir(dir).id
+				if dir == main && tc.keepMain {
+					name = "demo"
+				}
+				project, err := f.app.loadProjectWithBackend(t.Context(), f.backend, dir)
+				assert.NilError(t, err)
+				assert.Equal(t, project.Name, name)
+			}
+		})
+	}
 }
 
 func TestCopyCannotStopTheOwnersContainers(t *testing.T) {
@@ -297,6 +382,91 @@ func TestCopyCannotStopTheOwnersContainers(t *testing.T) {
 	for _, path := range []string{owner, ""} {
 		_, err := f.app.stopProject(t.Context(), "demo", projectActionRequest{Path: path})
 		assert.NilError(t, err)
+	}
+}
+
+func TestListProjectGroups(t *testing.T) {
+	f := newMovedFixture(t)
+	main := filepath.Join(f.root, "shop")
+	workspace := filepath.Join(f.root, "workspaces", "agent-1")
+	jjCheckout(t, main, false)
+	jjCheckout(t, workspace, true)
+	writeComposeFile(t, main, suffixModel)
+	writeComposeFile(t, workspace, suffixModel)
+	fork := filepath.Join(f.root, "fork")
+	jjCheckout(t, fork, false)
+	writeGitOrigin(t, filepath.Join(fork, ".git"), main)
+	writeComposeFile(t, fork, movedModel)
+	plain := filepath.Join(f.root, "plain")
+	writeComposeFile(t, plain, "services:\n  web:\n    image: app-${XE_PROJECT_ID}\n")
+	override := filepath.Join(f.root, "override")
+	writeComposeFile(t, override, suffixModel)
+	assert.NilError(t, os.WriteFile(filepath.Join(override, "compose.override.yaml"), []byte("name: other-${BRANCH:-local}\n"), 0o644))
+	t.Setenv("BRANCH", "test")
+	f.backend.EXPECT().List(gomock.Any(), gomock.Any()).Return([]composeapi.Stack{
+		{ID: "shop", Name: "shop", ConfigFiles: filepath.Join(main, "compose.yaml"), Status: "running(1)"},
+		{ID: "demo", Name: "demo", ConfigFiles: filepath.Join(fork, "compose.yaml"), Status: "running(1)"},
+	}, nil)
+	stacks, err := f.app.listStacks(t.Context(), composeapi.ListOptions{All: true})
+	assert.NilError(t, err)
+	groups := map[string]string{}
+	kinds := map[string]string{}
+	for _, stack := range stacks {
+		groups[stack.Name] = stack.Group
+		if stack.CheckoutKind != "" {
+			kinds[stack.Name] = stack.CheckoutKind
+		}
+	}
+	workspaceName := "shop-" + f.app.identityForDir(workspace).id
+	assert.DeepEqual(t, kinds, map[string]string{"demo": "fork", workspaceName: "workspace"})
+	assert.DeepEqual(t, groups, map[string]string{
+		"plain": "", "other-test": "other", "shop": "shop", workspaceName: "shop", "demo": "",
+	})
+}
+
+func TestExplicitProjectNameDoesNotInheritTemplateGroup(t *testing.T) {
+	t.Setenv("COMPOSE_PROJECT_NAME", "pinned")
+	f := newMovedFixture(t)
+	writeComposeFile(t, filepath.Join(f.root, "shop"), suffixModel)
+	f.backend.EXPECT().List(gomock.Any(), gomock.Any()).Return(nil, nil)
+	stacks, err := f.app.listStacks(t.Context(), composeapi.ListOptions{All: true})
+	assert.NilError(t, err)
+	assert.Equal(t, len(stacks), 1)
+	assert.Equal(t, stacks[0].Name, "pinned")
+	assert.Equal(t, stacks[0].Group, "")
+}
+
+func TestDotEnvProjectNameDoesNotInheritTemplateGroup(t *testing.T) {
+	f := newMovedFixture(t)
+	dir := filepath.Join(f.root, "shop")
+	writeComposeFile(t, dir, suffixModel)
+	assert.NilError(t, os.WriteFile(filepath.Join(dir, ".env"), []byte("COMPOSE_PROJECT_NAME=pinned\n"), 0o644))
+	f.backend.EXPECT().List(gomock.Any(), gomock.Any()).Return(nil, nil)
+	stacks, err := f.app.listStacks(t.Context(), composeapi.ListOptions{All: true})
+	assert.NilError(t, err)
+	assert.Equal(t, len(stacks), 1)
+	assert.Equal(t, stacks[0].Name, "pinned")
+	assert.Equal(t, stacks[0].Group, "")
+}
+
+func TestGroupUsesLastDeclaredNameAcrossFilesAndDocuments(t *testing.T) {
+	dir := t.TempDir()
+	writeComposeFile(t, dir, suffixModel)
+	override := filepath.Join(dir, "compose.override.yaml")
+	files := []string{filepath.Join(dir, "compose.yaml"), override}
+	assert.NilError(t, os.WriteFile(override, []byte("services:\n  web:\n    image: app:${TAG}\n"), 0o644))
+	assert.Equal(t, groupFromComposeFiles(files), "shop")
+	assert.NilError(t, os.WriteFile(override, []byte("name: prefix-${ID}\n---\nname: fixed\n"), 0o644))
+	assert.Equal(t, groupFromComposeFiles(files), "")
+}
+
+func TestProjectGroupUsesOnlyLiteralNameParts(t *testing.T) {
+	for name, want := range map[string]string{
+		"darc${XE_PROJECT_ID}": "darc", "darc-${BRANCH:-${DEFAULT:-local}}": "darc",
+		"api_$BRANCH": "api", "demo-${ENV}-web": "demo--web", "svc${A:-a}-api${B:-b}": "svc-api",
+		"plain": "", "demo$$BRANCH": "", "${NAME}": "", "darc3219cedb": "",
+	} {
+		assert.Equal(t, projectGroup(name), want, name)
 	}
 }
 

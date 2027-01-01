@@ -18,13 +18,18 @@ package serve
 
 import (
 	"context"
+	"errors"
+	"io"
+	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
 	composecli "github.com/compose-spec/compose-go/v2/cli"
 	"github.com/compose-spec/compose-go/v2/loader"
 	"github.com/compose-spec/compose-go/v2/types"
+	"go.yaml.in/yaml/v4"
 
 	composeapi "github.com/docker/compose/v5/pkg/api"
 )
@@ -101,6 +106,60 @@ func failedProjectName(ctx context.Context, backend composeapi.Compose, options 
 		}
 	}
 	return loader.NormalizeProjectName(filepath.Base(options.WorkingDir))
+}
+
+// Compose takes the last nonempty top-level name across files and YAML
+// documents. A concurrent edit can invalidate the display hint, never the model.
+func groupFromComposeFiles(files []string) string {
+	for i := len(files) - 1; i >= 0; i-- {
+		name, err := composeFileNameTemplate(files[i])
+		if err != nil {
+			return ""
+		}
+		if name != "" {
+			return projectGroup(name)
+		}
+	}
+	return ""
+}
+
+func composeFileNameTemplate(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = file.Close() }()
+	decoder := yaml.NewDecoder(file)
+	var name string
+	for {
+		var doc struct {
+			Name string `yaml:"name"`
+		}
+		if err := decoder.Decode(&doc); errors.Is(err, io.EOF) {
+			return name, nil
+		} else if err != nil {
+			return "", err
+		}
+		if doc.Name != "" {
+			name = doc.Name
+		}
+	}
+}
+
+var nameVariable = regexp.MustCompile(`\$\{[^{}]*\}|\$[a-zA-Z_]\w*`)
+
+// Keep the literal part of the name, removing nested defaults inside out.
+// Escaped dollars are literal and disappear during project name normalization.
+func projectGroup(name string) string {
+	name = strings.ReplaceAll(name, "$$", "")
+	literal := nameVariable.ReplaceAllString(name, "")
+	if literal == name {
+		return ""
+	}
+	for nameVariable.MatchString(literal) {
+		literal = nameVariable.ReplaceAllString(literal, "")
+	}
+	return strings.TrimRight(loader.NormalizeProjectName(literal), "-_")
 }
 
 func withoutConsistencyCheck(options composeapi.ProjectLoadOptions) composeapi.ProjectLoadOptions {

@@ -39,7 +39,6 @@ const (
 	gatewayStateHeader = "X-Compose-Gateway"
 
 	autostartContainerTimeout = 60 * time.Second
-	autostartBuildTimeout     = 10 * time.Minute
 	autostartErrorTTL         = 10 * time.Second
 	autostartCrashWindow      = 30 * time.Second
 	autostartMaxRapidStarts   = 3
@@ -122,7 +121,11 @@ func (g *appGateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	switch route.State {
-	case "uncreated", "created", "exited", "stopped":
+	case "uncreated":
+		writeGatewayError(w, req, http.StatusServiceUnavailable, "app_service_not_created",
+			fmt.Sprintf("Service %q in project %q has not been created yet. Use Compose up, watch, or Start in the Web UI before opening it.", route.Service, route.Project))
+		return
+	case "created", "exited", "stopped":
 		g.handleAutostart(w, req, route)
 		return
 	case "restarting":
@@ -145,30 +148,13 @@ func (g *appGateway) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 func (g *appGateway) handleAutostart(w http.ResponseWriter, req *http.Request, route routeResponse) {
 	startErr := g.autostart.ensureStarted(route, func() {
-		timeout := autostartBuildTimeout
-		if route.Container != "" {
-			timeout = autostartContainerTimeout
-		}
-		startCtx, cancel := context.WithTimeout(g.ctx, timeout)
+		startCtx, cancel := context.WithTimeout(g.ctx, autostartContainerTimeout)
 		defer cancel()
 
-		var err error
-		if route.Container != "" {
-			_, err = g.app.startContainer(startCtx, route.Project, containerActionRequest{
-				Path:      route.ConfigFiles,
-				Container: route.Container,
-			})
-		} else {
-			// Opening an uncreated service uses additive scoped up so missing
-			// dependencies are created and started without removing or recreating
-			// any existing resources.
-			_, err = g.app.upProject(startCtx, upRequest{
-				Project:  route.Project,
-				Path:     route.ConfigFiles,
-				Services: []string{route.Service},
-				additive: true,
-			})
-		}
+		_, err := g.app.startContainer(startCtx, route.Project, containerActionRequest{
+			Path:      route.ConfigFiles,
+			Container: route.Container,
+		})
 		g.autostart.finish(route, err)
 	})
 	if startErr != nil {

@@ -3,6 +3,8 @@
 		| 'warning'
 		| 'chevron'
 		| 'container'
+		| 'fork'
+		| 'workspace'
 		| 'dotted-circle'
 		| 'eye'
 		| 'eye-off'
@@ -63,6 +65,14 @@
 		<path d="M4 7.5 12 4l8 3.5v9L12 20l-8-3.5z" />
 		<path d="M4 7.5 12 11l8-3.5" />
 		<path d="M12 11v9" />
+	{:else if name === 'fork'}
+		<circle cx="5.5" cy="5" r="2.5" />
+		<circle cx="18.5" cy="5" r="2.5" />
+		<circle cx="12" cy="19" r="2.5" />
+		<path d="M5.5 7.5V9a3 3 0 0 0 3 3h7a3 3 0 0 0 3-3V7.5M12 12v4.5" />
+	{:else if name === 'workspace'}
+		<rect x="8" y="8" width="13" height="13" rx="2" />
+		<path d="M4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2M8 12h13" />
 	{:else if name === 'dotted-circle'}
 		<circle cx="12" cy="12" r="6" stroke-dasharray="1.5 2.5" />
 	{:else if name === 'eye'}

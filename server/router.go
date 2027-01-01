@@ -464,7 +464,13 @@ func (r *composeRouter) psProject(ctx context.Context, w http.ResponseWriter, re
 	if err != nil {
 		return err
 	}
-	containers, err := r.app.psProject(ctx, vars["project"], req.Form.Get("path"), req.Form["service"], all, req.Form["status"])
+	containersOnly, err := parseOptionalBool(req.Form.Get("containersOnly"))
+	if err != nil {
+		return err
+	}
+	containers, err := r.app.psProject(ctx, vars["project"], psRequest{
+		path: req.Form.Get("path"), services: req.Form["service"], all: all, statuses: req.Form["status"], containersOnly: containersOnly,
+	})
 	if err != nil {
 		return err
 	}
@@ -818,6 +824,7 @@ func serveRoutes() []routeSpec {
 			path:    "/ps/{project}",
 			summary: "List project containers as JSON",
 			queryParams: []queryParamSpec{
+				{Name: "containersOnly", Type: "boolean", Description: "List existing containers by project name without loading Compose files"},
 				{Name: "path", Type: "string", Description: "Optional project directory, compose file path, or comma-separated compose file list"},
 				{Name: "service", Type: "string", Repeated: true, Description: "Optional service names"},
 				{Name: "all", Type: "boolean", Description: "Include stopped containers"},

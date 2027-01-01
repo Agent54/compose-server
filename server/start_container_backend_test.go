@@ -344,7 +344,7 @@ volumes:
 	}
 }
 
-func TestAdditiveUpCreatesUncreatedServiceWithExistingDependencyReplicas(t *testing.T) {
+func TestStartServiceContainerPreservesExistingDependencyReplicas(t *testing.T) {
 	app, client, directory := realContainerApp(t, `name: demo
 services:
   web:
@@ -361,15 +361,16 @@ services:
 	db2.State = containertypes.StateRunning
 	web1 := serviceSummary(directory, "web", "1")
 
-	// Before web is created, ContainerList sees the two existing running db replicas.
-	beforeCreate := client.EXPECT().ContainerList(gomock.Any(), gomock.Any()).Return(
-		mobyclient.ContainerListResult{Items: []containertypes.Summary{db1, db2}}, nil,
-	).Times(3)
+	containers := []containertypes.Summary{db1, db2}
+	client.EXPECT().ContainerList(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, opts mobyclient.ContainerListOptions) (mobyclient.ContainerListResult, error) {
+		return mobyclient.ContainerListResult{Items: filterContainersByLabels(containers, opts.Filters)}, nil
+	}).AnyTimes()
 	client.EXPECT().NetworkList(gomock.Any(), gomock.Any()).Return(mobyclient.NetworkListResult{}, nil)
 	client.EXPECT().VolumeList(gomock.Any(), gomock.Any()).Return(mobyclient.VolumeListResult{}, nil)
 	client.EXPECT().ContainerCreate(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, options mobyclient.ContainerCreateOptions) (mobyclient.ContainerCreateResult, error) {
 			assert.Equal(t, options.Name, "demo-web-1")
+			containers = append(containers, web1)
 			return mobyclient.ContainerCreateResult{ID: web1.ID}, nil
 		},
 	)
@@ -381,18 +382,8 @@ services:
 			NetworkSettings: &containertypes.NetworkSettings{},
 		},
 	}, nil)
-	// Start phase sees both running db replicas plus the newly created web container,
-	// and only starts web (existing running db replicas are untouched and not scaled down).
-	client.EXPECT().ContainerList(gomock.Any(), gomock.Any()).Return(
-		mobyclient.ContainerListResult{Items: []containertypes.Summary{db1, db2, web1}}, nil,
-	).After(beforeCreate)
 	client.EXPECT().ContainerStart(gomock.Any(), web1.ID, gomock.Any()).Return(mobyclient.ContainerStartResult{}, nil)
 
-	_, err := app.upProject(t.Context(), upRequest{
-		Project:  "demo",
-		Path:     filepath.Join(directory, "compose.yaml"),
-		Services: []string{"web"},
-		additive: true,
-	})
+	_, err := app.startContainer(t.Context(), "demo", containerActionRequest{Path: directory, Service: "web"})
 	assert.NilError(t, err)
 }

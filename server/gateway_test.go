@@ -31,14 +31,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/compose-spec/compose-go/v2/types"
 	containertypes "github.com/moby/moby/api/types/container"
 	networktypes "github.com/moby/moby/api/types/network"
 	mobyclient "github.com/moby/moby/client"
 	"go.uber.org/mock/gomock"
 	"gotest.tools/v3/assert"
 
-	composeapi "github.com/docker/compose/v5/pkg/api"
 	"github.com/docker/compose/v5/server/relay"
 )
 
@@ -381,7 +379,7 @@ services:
 	}
 }
 
-func TestGatewayAutostartsUncreatedServiceWithDependenciesViaScopedUp(t *testing.T) {
+func TestGatewayRefusesToCreateUncreatedService(t *testing.T) {
 	f := newMovedFixture(t)
 	shop := filepath.Join(f.root, "shop")
 	writeComposeFile(t, shop, `name: shop
@@ -395,31 +393,26 @@ services:
 `)
 	f.containers = nil
 
-	startedCh := make(chan []string, 1)
-	f.backend.EXPECT().Up(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, project *types.Project, options composeapi.UpOptions) error {
-			assert.DeepEqual(t, options.Create.Services, []string{"web"})
-			assert.Equal(t, options.Create.Additive, true)
-			assert.Equal(t, options.Create.Recreate, composeapi.RecreateNever)
-			assert.Equal(t, options.Create.RecreateDependencies, composeapi.RecreateNever)
-			startedCh <- project.ServiceNames()
-			return nil
-		},
-	).Times(1)
-
+	// No backend.Up or ContainerStart expectations: any attempt to create or start
+	// an uncreated service from an HTTP route request must fail the test.
 	gw := newAppGateway(f.app, "", false)
 	t.Cleanup(gw.close)
 
-	req := httptest.NewRequest(http.MethodGet, "http://web.localhost/", http.NoBody)
-	rec := httptest.NewRecorder()
-	gw.ServeHTTP(rec, req)
-	assert.Equal(t, rec.Code, http.StatusServiceUnavailable)
-	assert.Equal(t, rec.Header().Get(gatewayStateHeader), "starting")
+	htmlReq := httptest.NewRequest(http.MethodGet, "http://web.localhost/", http.NoBody)
+	htmlReq.Header.Set("Accept", "text/html")
+	htmlRec := httptest.NewRecorder()
+	gw.ServeHTTP(htmlRec, htmlReq)
+	assert.Equal(t, htmlRec.Code, http.StatusServiceUnavailable)
+	assert.Equal(t, htmlRec.Header().Get(gatewayStateHeader), "")
+	assert.Assert(t, strings.Contains(htmlRec.Body.String(), "has not been created yet"))
 
-	select {
-	case services := <-startedCh:
-		assert.DeepEqual(t, services, []string{"db", "web"})
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected uncreated service autostart to run scoped up with dependencies")
-	}
+	jsonReq := httptest.NewRequest(http.MethodGet, "http://web.localhost/", http.NoBody)
+	jsonReq.Header.Set("Accept", "application/json")
+	jsonRec := httptest.NewRecorder()
+	gw.ServeHTTP(jsonRec, jsonReq)
+	assert.Equal(t, jsonRec.Code, http.StatusServiceUnavailable)
+	assert.Equal(t, jsonRec.Header().Get(gatewayStateHeader), "")
+	var payload map[string]any
+	assert.NilError(t, json.Unmarshal(jsonRec.Body.Bytes(), &payload))
+	assert.Equal(t, payload["error"], "app_service_not_created")
 }

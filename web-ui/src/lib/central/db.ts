@@ -5,7 +5,7 @@ import {
 	type LoadSubsetOptions
 } from '@tanstack/db';
 
-import { loadProjectServices } from './api';
+import { loadServiceSnapshots } from './api';
 import { initialBuilds, initialLogs, initialProjects, initialServices, initialUiState } from './sample-data';
 import type {
 	ComposeBuild,
@@ -268,15 +268,7 @@ async function syncProjectServices(
 		return;
 	}
 
-	const settings = settingsCollection.state.get('localstorage');
-	const requestedProjectIds = projectIds?.length ? projectIds : extractProjectIds(options);
-	const targetIds = [
-		...new Set(
-			requestedProjectIds.length
-				? [...requestedProjectIds, ...(settings?.expandedProjectIds ?? [])]
-				: (settings?.expandedProjectIds ?? [])
-		)
-	];
+	const targetIds = projectIds ?? extractProjectIds(options);
 	const projects = targetIds
 		.map((projectId) => projectsCollection.state.get(projectId))
 		.filter(Boolean) as ComposeProject[];
@@ -286,7 +278,7 @@ async function syncProjectServices(
 	}
 
 	const signature = projects
-		.map((project) => `${project.id}:${project.path}`)
+		.map((project) => `${project.id}:${project.path}:${project.containersOnly}`)
 		.sort()
 		.join('|');
 
@@ -303,26 +295,32 @@ async function syncProjectServices(
 	}
 
 	const loadPromise = serviceLoadQueue.then(async () => {
-		const snapshots = await Promise.all(
-			projectsToLoad.map(async (project) => ({
-				projectId: project.id,
-				services: await loadProjectServices(ui, project)
-			}))
-		);
-
-		writeServiceSnapshots(snapshots);
-
-		for (const project of projectsToLoad) {
-			loadedServicePaths.set(project.id, project.path);
+		const results = await loadServiceSnapshots(ui, projectsToLoad);
+		// A concurrent /ls may have removed a project or changed its path.
+		const snapshots = [];
+		for (const { projectId, path, containersOnly, services, error } of results) {
+			const current = projectsCollection.state.get(projectId);
+			if (!current || current.path !== path || current.containersOnly !== containersOnly) continue;
+			if (current.servicesError !== error) {
+				projectsCollection.update(projectId, (draft) => {
+					draft.servicesError = error;
+				});
+			}
+			if (services) {
+				snapshots.push({ projectId, services });
+				loadedServicePaths.set(projectId, path);
+			}
 		}
+		if (snapshots.length) writeServiceSnapshots(snapshots);
 	});
 
-	serviceLoadPromise = loadPromise.finally(() => {
-		if (serviceLoadPromise === loadPromise) {
+	const pending = loadPromise.finally(() => {
+		if (serviceLoadPromise === pending) {
 			serviceLoadPromise = null;
 			serviceLoadSignature = '';
 		}
 	});
+	serviceLoadPromise = pending;
 	serviceLoadQueue = loadPromise.then(
 		() => undefined,
 		() => undefined
@@ -429,7 +427,7 @@ export function setConnectionState(status: ConnectionStatus, statusDetail: strin
 	updateUiState({ status, statusDetail });
 }
 
-export function hydrateProjects(projects: ComposeProject[], services: ComposeService[]) {
+export function hydrateProjects(projects: ComposeProject[], services: ComposeService[], polling: Set<string>) {
 	const uniqueProjects = [...new Map(projects.map((project) => [project.id, project])).values()];
 	const nextProjectIds = new Set(uniqueProjects.map((project) => project.id));
 	const removedProjectIds = currentProjects()
@@ -441,11 +439,16 @@ export function hydrateProjects(projects: ComposeProject[], services: ComposeSer
 		loadedServicePaths.delete(projectId);
 	}
 
+	const invalidated = [...removedProjectIds];
 	for (const project of uniqueProjects) {
-		upsert(projectsCollection, project);
+		const previous = projectsCollection.state.get(project.id);
+		const changed = previous && (previous.path !== project.path || previous.containersOnly !== project.containersOnly);
+		if (changed) invalidated.push(project.id);
+		const keepError = !changed && previous?.statusLabel === project.statusLabel && polling.has(project.id);
+		upsert<ComposeProject>(projectsCollection, { ...project, servicesError: keepError ? previous?.servicesError : undefined });
 	}
 
-	clearServicesForProjects(removedProjectIds);
+	clearServicesForProjects(invalidated);
 
 	if (services.length) {
 		const serviceSnapshots = [...services.reduce((grouped, service) => {
